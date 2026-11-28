@@ -27,12 +27,12 @@ import java.util.concurrent.Executors;
 /**
  * Dual-source OTA updater (LAN PC + GitHub Releases):
  * 1) Checks local PC server GET <pc_url>/api/info (instant LAN updates)
- * 2) Also checks GitHub Releases API for nzz0991999-ai/xiaomi-rear-ai-pet (global viewer updates!)
+ * 2) Also checks GitHub Releases API for zcluu/xiaomi-rear-ai-pet (global viewer updates!)
  * 3) Picks whichever newer version is available and installs via native PackageInstaller session.
  */
 public final class AppUpdater {
     private static final String GITHUB_LATEST_RELEASE_API =
-            "https://api.github.com/repos/nzz0991999-ai/xiaomi-rear-ai-pet/releases/latest";
+            "https://api.github.com/repos/zcluu/xiaomi-rear-ai-pet/releases/latest";
 
     public static final class UpdateInfo {
         public final boolean hasUpdate;

@@ -38,6 +38,12 @@ import java.util.List;
  */
 public class MainActivity extends Activity implements ShizukuBridge.Listener, DiagLog.Listener {
     private static final String SHIZUKU_DOWNLOAD_URL = "https://github.com/RikkaApps/Shizuku/releases";
+    /**
+     * Optional pre-filled hub address. Left empty on purpose: the field is filled
+     * from LAN discovery or typed by the user, and no private address is baked
+     * into a public build.
+     */
+    private static final String DEFAULT_SERVER_URL = "";
 
     private SharedPreferences prefs;
     private EditText urlInput;
@@ -291,7 +297,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         urlInput.setBackground(roundedBg(Color.parseColor("#0A0E16"), Color.parseColor("#2B3B52"), 10));
         urlInput.setPadding(dp(12), dp(9), dp(12), dp(9));
-        urlInput.setText(prefs.getString("url", ""));
+        urlInput.setText(prefs.getString("url", DEFAULT_SERVER_URL));
         LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         urlLp.topMargin = dp(8);
@@ -595,7 +601,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
 
     private String currentUrl() {
         String s = urlInput.getText().toString().trim();
-        if (s.isEmpty()) return "http://127.0.0.1:8765/";
+        if (s.isEmpty()) return DEFAULT_SERVER_URL;
         if (!s.startsWith("http://") && !s.startsWith("https://")) s = "http://" + s;
         return s;
     }

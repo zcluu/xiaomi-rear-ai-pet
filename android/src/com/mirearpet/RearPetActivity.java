@@ -244,6 +244,9 @@ public class RearPetActivity extends Activity {
             url = getSharedPreferences("mi_rear_pet", MODE_PRIVATE)
                     .getString("url", "http://127.0.0.1:8765/");
         }
+        if (url == null || url.trim().isEmpty()) {
+            url = "http://127.0.0.1:8765/";
+        }
         if (!url.startsWith("http://") && !url.startsWith("https://")) {
             url = "http://" + url;
         }

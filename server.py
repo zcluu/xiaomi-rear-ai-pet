@@ -14,6 +14,7 @@ Works out-of-the-box on macOS, Windows, and Linux with ZERO external dependencie
 
 import argparse
 import errno
+import hmac
 import json
 import mimetypes
 import os
@@ -43,6 +44,91 @@ SHIZUKU_APK_PATH = ROOT_DIR / "android" / "dist" / "Shizuku.apk"
 APK_MANIFEST_PATH = ROOT_DIR / "android" / "AndroidManifest.xml"
 DISCOVERY_PORT = 8766
 
+# Files the hub hands out so a fresh machine can install its agent hooks with a
+# single command instead of copying files around.
+CLIENT_FILES = ("hook_client.py", "hook_manager.py", "connect_hub.py")
+# Extra files the DSH plugin needs; served under /client/adapters/dsh-plugin/<name>.
+CLIENT_ASSET_FILES = (
+    "adapters/dsh-plugin/package.json",
+    "adapters/dsh-plugin/index.js",
+    "adapters/dsh-plugin/cordis.patch.yml",
+    "adapters/dsh-plugin/README.md",
+)
+
+INSTALL_SH = r"""#!/usr/bin/env bash
+# Mi Rear AI Pet - one-shot hook installer.
+#   curl -fsSL __HUB__/install.sh | bash
+#   curl -fsSL __HUB__/install.sh | bash -s -- --device office-pc
+set -euo pipefail
+
+HUB="${MI_REAR_PET_HUB:-__HUB__}"
+DIR="${MI_REAR_PET_DIR:-$HOME/.mi-rear-pet/client}"
+
+PY=""
+for c in python3 python; do
+  if command -v "$c" >/dev/null 2>&1; then PY="$c"; break; fi
+done
+if [ -z "$PY" ]; then
+  echo "[x] 未找到 Python 3，请先安装 Python 3.9+"
+  exit 1
+fi
+
+echo "[1/2] 下载客户端到 $DIR"
+mkdir -p "$DIR"
+fetch() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$1" -o "$2"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$2" "$1"
+  else
+    echo "[x] 需要 curl 或 wget" >&2
+    exit 1
+  fi
+}
+for f in hook_client.py hook_manager.py connect_hub.py; do
+  fetch "$HUB/client/$f" "$DIR/$f"
+done
+mkdir -p "$DIR/adapters/dsh-plugin"
+for f in package.json index.js cordis.patch.yml README.md; do
+  fetch "$HUB/client/adapters/dsh-plugin/$f" "$DIR/adapters/dsh-plugin/$f" || true
+done
+
+echo "[2/2] 连接中枢并接入本机 Agent"
+cd "$DIR"
+"$PY" connect_hub.py --url "$HUB" --install "$@"
+
+echo
+echo "完成。验证: echo '{}' | $PY $DIR/hook_client.py claude UserPromptSubmit"
+"""
+
+INSTALL_PS1 = r"""# Mi Rear AI Pet - one-shot hook installer (Windows)
+#   irm __HUB__/install.ps1 | iex
+$ErrorActionPreference = "Stop"
+$Hub = if ($env:MI_REAR_PET_HUB) { $env:MI_REAR_PET_HUB } else { "__HUB__" }
+$Dir = Join-Path $HOME ".mi-rear-pet\client"
+
+$py = (Get-Command python -ErrorAction SilentlyContinue)
+if (-not $py) { Write-Error "未找到 Python，请先安装 Python 3.9+"; exit 1 }
+
+Write-Host "[1/2] 下载客户端到 $Dir"
+New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+foreach ($f in @("hook_client.py", "hook_manager.py", "connect_hub.py")) {
+  Invoke-WebRequest -UseBasicParsing "$Hub/client/$f" -OutFile (Join-Path $Dir $f)
+}
+$PluginDir = Join-Path $Dir "adapters\dsh-plugin"
+New-Item -ItemType Directory -Force -Path $PluginDir | Out-Null
+foreach ($f in @("package.json", "index.js", "cordis.patch.yml", "README.md")) {
+  try {
+    Invoke-WebRequest -UseBasicParsing "$Hub/client/adapters/dsh-plugin/$f" -OutFile (Join-Path $PluginDir $f)
+  } catch { }
+}
+
+Write-Host "[2/2] 连接中枢并接入本机 Agent"
+Set-Location $Dir
+& $py.Source (Join-Path $Dir "connect_hub.py") --url $Hub --install
+"""
+
+
 
 def _read_apk_manifest_version() -> Tuple[int, str]:
     try:
@@ -55,7 +141,25 @@ def _read_apk_manifest_version() -> Tuple[int, str]:
     except OSError:
         return 0, "0.0.0"
 
-PROVIDERS = ("codex", "dsh", "antigravity", "claude", "workbuddy", "cursor", "gemini", "custom")
+PROVIDERS = (
+    "codex",
+    "dsh",
+    "antigravity",
+    "claude",
+    "workbuddy",
+    "codebuddy",
+    "cursor",
+    "gemini",
+    "grok",
+    "custom",
+)
+# Any provider id matching this pattern is accepted verbatim, so third-party
+# agents reported from other machines keep their own identity instead of being
+# collapsed into the shared "custom" bucket.
+PROVIDER_RE = re.compile(r"^[a-z0-9_-]{1,24}$")
+# Paths that require the access token when one is configured.
+# /download/* stays public: the Android app fetches the APK/Shizuku directly.
+PROTECTED_PREFIXES = ("/api/",)
 PRIORITY = {
     "idle": 0,
     "completed_unread": 1,
@@ -181,7 +285,7 @@ class UniversalStatusHub:
         """Accept a lifecycle event from POST /api/event or POST /api/test."""
         now = time.time()
         provider = str(body.get("provider", "custom")).strip().lower()
-        if provider not in PROVIDERS:
+        if not PROVIDER_RE.match(provider):
             provider = "custom"
         state = str(body.get("state", "idle")).strip().lower()
         if state not in PRIORITY:
@@ -190,6 +294,7 @@ class UniversalStatusHub:
         session = str(body.get("session") or "default")[:48]
         turn = str(body.get("turn") or "")[:48]
         event_name = str(body.get("event") or state)[:48]
+        device = str(body.get("device") or "").strip()[:32]
         is_completion = bool(body.get("completion", False)) or state == "completed_unread"
 
         with self._lock:
@@ -201,6 +306,7 @@ class UniversalStatusHub:
                 "at": now,
                 "turn": turn,
                 "event": event_name,
+                "device": device,
             }
             if is_completion:
                 old_turn = old.get("completed_turn") if old else None
@@ -251,7 +357,20 @@ class UniversalStatusHub:
             for key, item in self._sessions.items():
                 age = now - float(item.get("at", 0))
                 st = item.get("state", "idle")
-                ttl = 600.0 if st in ("running", "waiting_user") else 300.0
+                # Session lifetime is decided here, never on the client. Every
+                # hook refreshes "at", so a task that keeps emitting events stays
+                # visible no matter how long it runs; the TTL only cleans up after
+                # a crash. completed/failed are transient by design (2 min),
+                # running gets 30 min of silence, waiting_user 12 h because the
+                # user may be away and must still see which machine is blocked.
+                if key[1] == "console-test":
+                    ttl = 120.0
+                elif st == "waiting_user":
+                    ttl = 43200.0
+                elif st == "running":
+                    ttl = 1800.0
+                else:
+                    ttl = 120.0
                 if age < ttl and st != "idle":
                     alive_sessions[key] = item
             self._sessions = alive_sessions
@@ -262,16 +381,23 @@ class UniversalStatusHub:
             ]
 
             providers: Dict[str, str] = {p: "idle" for p in PROVIDERS}
+            provider_devices: Dict[str, Dict[str, str]] = {}
             for item in self._sessions.values():
                 p = item["provider"]
                 st = item["state"]
-                if PRIORITY.get(st, 0) > PRIORITY.get(providers[p], 0):
+                if PRIORITY.get(st, 0) > PRIORITY.get(providers.get(p, "idle"), 0):
                     providers[p] = st
+                dev = str(item.get("device") or "")
+                if dev:
+                    bucket = provider_devices.setdefault(p, {})
+                    if PRIORITY.get(st, 0) > PRIORITY.get(bucket.get(dev, "idle"), 0):
+                        bucket[dev] = st
 
             if self._agy_ax_waiting and providers.get("antigravity") == "running":
                 providers["antigravity"] = "waiting_user"
 
             combined = max(providers.values(), key=PRIORITY.get)
+            devices = sorted({str(item.get("device") or "") for item in self._sessions.values()} - {""})
             phone_count = sum(1 for role in self._subscribers.values() if role == "phone")
             total_clients = len(self._subscribers)
 
@@ -279,6 +405,8 @@ class UniversalStatusHub:
                 "hub_online": True,
                 "stale": False,
                 "providers": providers,
+                "provider_devices": provider_devices,
+                "devices": devices,
                 "combined": combined,
                 "completion_epoch": self._completion_epoch,
                 "completions": list(self._completions[-16:]),
@@ -291,6 +419,8 @@ class UniversalStatusHub:
         seqs = [(c.get("provider"), c.get("sequence")) for c in snap.get("completions", [])]
         key_obj = {
             "providers": snap["providers"],
+            "provider_devices": snap.get("provider_devices", {}),
+            "devices": snap.get("devices", []),
             "combined": snap["combined"],
             "completion_epoch": snap.get("completion_epoch", ""),
             "completion_seqs": seqs,
@@ -486,14 +616,63 @@ class LanDiscoveryResponder:
                 break
 
 
-def make_handler(hub: UniversalStatusHub, port: int):
+def make_handler(
+    hub: UniversalStatusHub,
+    port: int,
+    token: str = "",
+    public_url: str = "",
+    allow_agent_install: bool = True,
+):
     class PetRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def _base_url(self) -> str:
+            if public_url:
+                return public_url.rstrip("/")
+            return f"http://{get_lan_ip()}:{port}"
+
+        def _request_base(self) -> str:
+            """Base URL as seen by the caller, so install scripts work both over
+            the tailnet IP and behind a reverse proxy."""
+            host = (self.headers.get("Host") or "").strip()
+            if not host:
+                return self._base_url()
+            proto = (self.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip().lower()
+            if proto not in ("http", "https"):
+                proto = "http"
+            return f"{proto}://{host}"
+
+        def _authorized(self) -> bool:
+            if not token:
+                return True
+            # The local console / local agents never need the token.
+            if self.client_address and self.client_address[0] in ("127.0.0.1", "::1"):
+                return True
+            got = ""
+            qs = parse_qs(urlparse(self.path).query)
+            for key in ("t", "token"):
+                if qs.get(key):
+                    got = str(qs[key][0]).strip()
+                    break
+            if not got:
+                auth = self.headers.get("Authorization", "")
+                if auth.lower().startswith("bearer "):
+                    got = auth[7:].strip()
+            return bool(got) and hmac.compare_digest(got, token)
+
+        def _deny_if_unauthorized(self) -> bool:
+            path = urlparse(self.path).path
+            if path.startswith(PROTECTED_PREFIXES) and not self._authorized():
+                self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                return True
+            return False
 
         def log_message(self, format: str, *args) -> None:
             client_ip = self.client_address[0] if self.client_address else ""
             if client_ip and client_ip not in ("127.0.0.1", "::1"):
-                print(f"[局域网设备 {client_ip}] {format % args}", flush=True)
+                # Never write the access token into logs.
+                msg = re.sub(r"([?&](?:t|token)=)[^&\s\"]+", r"\1***", format % args)
+                print(f"[接入设备 {client_ip}] {msg}", flush=True)
 
         def _send_bytes(
             self,
@@ -555,6 +734,8 @@ def make_handler(hub: UniversalStatusHub, port: int):
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
+            if self._deny_if_unauthorized():
+                return
 
             if path == "/api/event":
                 body = self._read_json_body()
@@ -589,6 +770,12 @@ def make_handler(hub: UniversalStatusHub, port: int):
                 return
 
             if path == "/api/agents/install":
+                if not allow_agent_install:
+                    self._send_json(
+                        {"ok": False, "error": "该操作仅允许在本机控制台执行"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
                 body = self._read_json_body()
                 agent = str(body.get("agent", "")).strip().lower()
                 res = hook_manager.install_agent(agent)
@@ -596,6 +783,12 @@ def make_handler(hub: UniversalStatusHub, port: int):
                 return
 
             if path == "/api/agents/remove":
+                if not allow_agent_install:
+                    self._send_json(
+                        {"ok": False, "error": "该操作仅允许在本机控制台执行"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
                 body = self._read_json_body()
                 agent = str(body.get("agent", "")).strip().lower()
                 res = hook_manager.remove_agent(agent)
@@ -626,6 +819,8 @@ def make_handler(hub: UniversalStatusHub, port: int):
             parsed = urlparse(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)
+            if self._deny_if_unauthorized():
+                return
 
             if path == "/api/status":
                 body = json.dumps(hub.get_current(), ensure_ascii=False).encode("utf-8")
@@ -635,7 +830,8 @@ def make_handler(hub: UniversalStatusHub, port: int):
             if path == "/api/info":
                 lan_ips = get_lan_ips()
                 lan_ip = lan_ips[0]
-                lan_url = f"http://{lan_ip}:{port}/"
+                base = self._base_url()
+                lan_url = f"{base}/?t={token}" if token else f"{base}/"
                 apk_ok = APK_PATH.is_file()
                 shizuku_ok = SHIZUKU_APK_PATH.is_file()
                 apk_vc, apk_vn = _read_apk_manifest_version()
@@ -648,14 +844,16 @@ def make_handler(hub: UniversalStatusHub, port: int):
                         "lan_ip": lan_ip,
                         "lan_ips": lan_ips,
                         "port": port,
+                        "public_url": base,
+                        "token_required": bool(token),
                         "lan_url": lan_url,
                         "apk_available": apk_ok,
                         "apk_version_code": apk_vc,
                         "apk_version_name": apk_vn,
-                        "apk_url": f"http://{lan_ip}:{port}/download/MiRearPet.apk",
+                        "apk_url": f"{base}/download/MiRearPet.apk",
                         "apk_size_kb": round(APK_PATH.stat().st_size / 1024, 1) if apk_ok else 0,
                         "shizuku_apk_available": shizuku_ok,
-                        "shizuku_apk_url": f"http://{lan_ip}:{port}/download/Shizuku.apk",
+                        "shizuku_apk_url": f"{base}/download/Shizuku.apk",
                         "shizuku_apk_size_mb": round(SHIZUKU_APK_PATH.stat().st_size / (1024 * 1024), 2) if shizuku_ok else 0,
                         "connected_phones": phones,
                         "connected_clients": total,
@@ -675,6 +873,26 @@ def make_handler(hub: UniversalStatusHub, port: int):
             if path == "/api/agents":
                 body = json.dumps({"agents": hook_manager.get_agents_status()}, ensure_ascii=False).encode("utf-8")
                 self._send_bytes(body, "application/json; charset=utf-8", head_only=head_only)
+                return
+
+            # ---- One-command client bootstrap for other machines ----
+            if path.startswith("/client/"):
+                name = path[len("/client/"):]
+                allowed = name in CLIENT_FILES or name in CLIENT_ASSET_FILES
+                target = (ROOT_DIR / name).resolve()
+                if not allowed or not target.is_file() or ROOT_DIR not in target.parents:
+                    self._send_bytes(b"Not Found", "text/plain; charset=utf-8", HTTPStatus.NOT_FOUND, head_only=head_only)
+                    return
+                self._send_bytes(target.read_bytes(), "text/plain; charset=utf-8", head_only=head_only)
+                return
+
+            if path in ("/install.sh", "/install.ps1"):
+                base = self._request_base()
+                if path == "/install.sh":
+                    script, ctype = INSTALL_SH.replace("__HUB__", base), "text/x-shellscript; charset=utf-8"
+                else:
+                    script, ctype = INSTALL_PS1.replace("__HUB__", base), "text/plain; charset=utf-8"
+                self._send_bytes(script.encode("utf-8"), ctype, head_only=head_only)
                 return
 
             if path == "/api/qr.svg":
@@ -866,6 +1084,21 @@ def main() -> None:
     parser.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
     parser.add_argument("--open", action="store_true", help="Auto-open desktop preview & setup console in browser")
+    parser.add_argument(
+        "--token",
+        default=os.environ.get("MI_REAR_PET_TOKEN", ""),
+        help="Require this access token on all /api/* calls (loopback is exempt)",
+    )
+    parser.add_argument(
+        "--public-url",
+        default=os.environ.get("MI_REAR_PET_PUBLIC_URL", ""),
+        help="Public base URL used in QR codes / APK links, e.g. http://100.x.y.z:8765",
+    )
+    parser.add_argument(
+        "--no-agent-install",
+        action="store_true",
+        help="Disable /api/agents/install|remove (use on a shared remote host)",
+    )
     args = parser.parse_args()
 
     console_url = f"http://127.0.0.1:{args.port}/?preview=1"
@@ -886,7 +1119,16 @@ def main() -> None:
 
     hub = UniversalStatusHub()
     try:
-        server = QuietThreadingHTTPServer((args.host, args.port), make_handler(hub, args.port))
+        server = QuietThreadingHTTPServer(
+            (args.host, args.port),
+            make_handler(
+                hub,
+                args.port,
+                token=args.token,
+                public_url=args.public_url,
+                allow_agent_install=not args.no_agent_install,
+            ),
+        )
     except OSError as exc:
         winerr = getattr(exc, "winerror", None)
         print("=" * 64)
@@ -907,12 +1149,16 @@ def main() -> None:
 
     lan_ip = get_lan_ip()
     phone_url = f"http://{lan_ip}:{args.port}/"
+    if args.public_url:
+        phone_url = args.public_url.rstrip("/") + ("/?t=" + args.token if args.token else "/")
 
     print("=" * 64)
     print("  小米妙享背屏 AI 桌宠 · 通用独立版服务已启动 (v2.0)")
     print("=" * 64)
     print(f"  电脑控制台/预览 : {console_url}")
-    print(f"  手机局域网直连  : {phone_url}")
+    print(f"  手机直连地址    : {phone_url}")
+    if args.token:
+        print(f"  访问令牌        : {args.token}")
     print(f"  APK 扫码直装    : http://{lan_ip}:{args.port}/download/MiRearPet.apk")
     print(f"  局域网自动发现  : UDP :{DISCOVERY_PORT} 已开启（App 打开自动搜到本机）")
     print(f"  USB 数据线直连  : adb reverse tcp:{args.port} tcp:{args.port}")

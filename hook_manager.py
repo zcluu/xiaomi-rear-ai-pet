@@ -28,9 +28,19 @@ HOOK_MARKER = "Mi Rear AI Pet status"
 AGY_ENTRY_NAME = "mi-rear-pet-status"
 
 
+def _stable_python() -> str:
+    """Interpreter written into hook commands. On POSIX prefer the system python
+    so the command text does not depend on which python ran the installer
+    (conda vs /usr/bin), which would invalidate Codex's hook trust hash."""
+    if os.name != "nt":
+        for cand in ("/usr/bin/python3", "/usr/local/bin/python3"):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    return sys.executable or ("python" if os.name == "nt" else "/usr/bin/python3")
+
+
 def _format_command(provider: str, event: str) -> str:
-    py = sys.executable or ("python" if os.name == "nt" else "/usr/bin/python3")
-    argv = [py, str(HOOK_CLIENT), provider, event]
+    argv = [_stable_python(), str(HOOK_CLIENT), provider, event]
     if os.name == "nt":
         return subprocess.list2cmdline(argv)
     return " ".join(shlex.quote(part) for part in argv)
@@ -40,6 +50,45 @@ def _is_our_command(cmd: Any, provider: str) -> bool:
     if not isinstance(cmd, str):
         return False
     return "hook_client.py" in cmd and f" {provider} " in f"{cmd} "
+
+
+_HOOK_CLIENT_RE = re.compile(r"""(?:"([^"]*hook_client\.py)"|'([^']*hook_client\.py)'|(\S*hook_client\.py))""")
+
+
+def _reusable_command(cmd: Any, provider: str) -> Optional[str]:
+    """Return an existing hook command unchanged when it still points at a real
+    hook_client.py. Codex hashes hook text to decide trust, so regenerating the
+    string (e.g. a different python interpreter because install.sh ran under
+    /usr/bin/python3 instead of conda) silently revokes a granted approval."""
+    if not isinstance(cmd, str) or not _is_our_command(cmd, provider):
+        return None
+    match = _HOOK_CLIENT_RE.search(cmd)
+    if not match:
+        return None
+    client_path = next((g for g in match.groups() if g), "")
+    try:
+        if not client_path or not Path(client_path).exists():
+            return None
+        # The interpreter must still exist too, otherwise the hook would stay broken.
+        for token in re.findall(r'"[^"]*"|\'[^\']*\'|\S+', cmd):
+            bare = token.strip("\"'")
+            if "python" in bare.lower() and os.path.isabs(bare) and not Path(bare).exists():
+                return None
+        return cmd
+    except OSError:
+        return None
+
+
+def _format_command_gitbash(provider: str, event: str) -> str:
+    """Command string for agents that execute hooks through Git Bash on Windows
+    (CodeBuddy Code). Backslashes would be swallowed by the shell, so every path
+    is quoted and normalised to forward slashes."""
+    argv = [_stable_python(), str(HOOK_CLIENT), provider, event]
+    if os.name == "nt":
+        argv = [part.replace("\\", "/") for part in argv]
+        return " ".join(f'"{part}"' for part in argv)
+    return " ".join(shlex.quote(part) for part in argv)
+
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -149,6 +198,9 @@ CLAUDE_EVENTS = (
 
 
 def _claude_path() -> Path:
+    env_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser() / "settings.json"
     return Path.home() / ".claude" / "settings.json"
 
 
@@ -239,9 +291,127 @@ CODEX_EVENTS = (
 )
 
 
+# Codex is often started through a per-environment launcher (a `codex` symlink that
+# points into ~/.codex/environments/<name>/packages/...). In that setup $CODEX_HOME is
+# frequently *not* exported, so falling back to ~/.codex writes hooks that Codex never
+# reads. Resolve the real home from the launcher instead of assuming the default.
+
+_CODEX_HOME_MARKERS = ("config.toml", "auth.json", "history.jsonl", "sessions", "environments")
+
+
+def _looks_like_codex_home(path: Path) -> bool:
+    try:
+        if not path.is_dir():
+            return False
+        if (path / "config.toml").exists():
+            return True
+        return sum(1 for m in _CODEX_HOME_MARKERS if (path / m).exists()) >= 2
+    except OSError:
+        return False
+
+
+def _codex_launchers() -> List[Path]:
+    """Every `codex` executable we can find, used only to locate its home directory."""
+    found: List[Path] = []
+    seen = set()
+
+    def add(p: Optional[str]) -> None:
+        if not p:
+            return
+        try:
+            real = Path(os.path.realpath(os.path.expanduser(p)))
+        except OSError:
+            return
+        key = str(real)
+        if key in seen or not real.is_file():
+            return
+        seen.add(key)
+        found.append(real)
+
+    add(shutil.which("codex"))
+    home = Path.home()
+    for rel in (
+        ".local/bin/codex",
+        "bin/codex",
+        ".npm-global/bin/codex",
+        ".bun/bin/codex",
+        ".local/share/pnpm/codex",
+    ):
+        add(str(home / rel))
+    for rel in ("/usr/local/bin/codex", "/usr/bin/codex", "/opt/homebrew/bin/codex"):
+        add(rel)
+    add(_find_codex_binary())
+    return found
+
+
+def _codex_home_from_launcher(binary: Path) -> List[Path]:
+    """Walk up from a resolved codex binary until a directory that looks like CODEX_HOME."""
+    out: List[Path] = []
+    try:
+        parents = list(binary.parents)[:10]
+    except OSError:
+        return out
+    for anc in parents:
+        if _looks_like_codex_home(anc):
+            out.append(anc)
+            # ~/.codex/environments/<name> style layouts also record the active env.
+            cur = anc / "current-environment"
+            try:
+                if cur.is_file():
+                    env_dir = Path(cur.read_text(encoding="utf-8").strip())
+                    if env_dir.is_dir():
+                        out.insert(0, env_dir)
+            except OSError:
+                pass
+            break
+    return out
+
+
+def _codex_home_candidates() -> List[Path]:
+    """Ordered candidate CODEX_HOME dirs: explicit override, launcher-derived, then default."""
+    out: List[Path] = []
+
+    def add(p: Any) -> None:
+        if not p:
+            return
+        try:
+            path = Path(os.path.expanduser(str(p).strip()))
+        except (OSError, ValueError):
+            return
+        if path not in out:
+            out.append(path)
+
+    add(os.environ.get("MI_REAR_PET_CODEX_HOME"))
+    add(os.environ.get("CODEX_HOME"))
+    for binary in _codex_launchers():
+        for home in _codex_home_from_launcher(binary):
+            add(home)
+    add(Path.home() / ".codex")
+    return out
+
+
+def _resolve_codex_home() -> Path:
+    candidates = _codex_home_candidates()
+    for path in candidates:
+        if _looks_like_codex_home(path):
+            return path
+    return candidates[0] if candidates else Path.home() / ".codex"
+
+
+def _codex_homes() -> List[Path]:
+    """Every real Codex home on this machine (one per environment when a launcher manages them)."""
+    primary = _resolve_codex_home()
+    homes = [primary]
+    for path in _codex_home_candidates():
+        if path == primary or path in homes:
+            continue
+        if _looks_like_codex_home(path):
+            homes.append(path)
+    return homes
+
+
 def _codex_path() -> Path:
-    root = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
-    return root / "hooks.json"
+    return _resolve_codex_home() / "hooks.json"
 
 
 _CODEX_TRUST_CACHE: Dict[str, Any] = {"sig": None, "result": None}
@@ -446,9 +616,9 @@ def _get_codex_trust_status() -> Dict[str, Any]:
     return result
 
 
-def _is_codex_installed() -> bool:
+def _codex_hooks_present(path: Path) -> bool:
     try:
-        cfg = _read_json_obj(_codex_path())
+        cfg = _read_json_obj(path)
         hooks = cfg.get("hooks", {})
         if not isinstance(hooks, dict):
             return False
@@ -466,20 +636,24 @@ def _is_codex_installed() -> bool:
     return False
 
 
-def _configure_codex(remove: bool = False) -> Dict[str, Any]:
-    path = _codex_path()
+def _is_codex_installed() -> bool:
+    return any(_codex_hooks_present(home / "hooks.json") for home in _codex_homes())
+
+
+def _configure_codex_file(path: Path, remove: bool) -> None:
     cfg = _read_json_obj(path)
     if not remove:
         _backup_once(path, "codex-hooks")
     hooks = cfg.setdefault("hooks", {})
     if not isinstance(hooks, dict):
-        raise ValueError("Invalid hooks object in ~/.codex/hooks.json")
+        raise ValueError(f"Invalid hooks object in {path}")
 
     for event in CODEX_EVENTS:
         groups = hooks.get(event, [])
         if not isinstance(groups, list):
             groups = []
         kept = []
+        reuse_cmd: Optional[str] = None
         for group in groups:
             if not isinstance(group, dict):
                 kept.append(group)
@@ -488,14 +662,15 @@ def _configure_codex(remove: bool = False) -> Dict[str, Any]:
             if not isinstance(sub, list):
                 kept.append(group)
                 continue
-            remaining = [
-                h
-                for h in sub
-                if not (
-                    isinstance(h, dict)
-                    and (h.get("statusMessage") == HOOK_MARKER or _is_our_command(h.get("command"), "codex"))
-                )
-            ]
+            remaining = []
+            for h in sub:
+                if isinstance(h, dict) and (
+                    h.get("statusMessage") == HOOK_MARKER or _is_our_command(h.get("command"), "codex")
+                ):
+                    if reuse_cmd is None:
+                        reuse_cmd = _reusable_command(h.get("command"), "codex")
+                    continue
+                remaining.append(h)
             if remaining:
                 kept.append(dict(group, hooks=remaining))
         if not remove:
@@ -504,7 +679,9 @@ def _configure_codex(remove: bool = False) -> Dict[str, Any]:
                     "hooks": [
                         {
                             "type": "command",
-                            "command": _format_command("codex", event),
+                            # Reusing the previous text keeps Codex's trust hash intact,
+                            # so re-running the installer never invalidates an approval.
+                            "command": reuse_cmd or _format_command("codex", event),
                             "timeout": 2,
                             "statusMessage": HOOK_MARKER,
                         }
@@ -517,12 +694,31 @@ def _configure_codex(remove: bool = False) -> Dict[str, Any]:
             hooks.pop(event, None)
 
     _atomic_write_json(path, cfg)
+
+
+def _configure_codex(remove: bool = False) -> Dict[str, Any]:
+    homes = _codex_homes()
+    written: List[str] = []
+    for home in homes:
+        path = home / "hooks.json"
+        try:
+            _configure_codex_file(path, remove)
+        except Exception as exc:  # keep going: one broken environment must not block the rest
+            if len(homes) == 1:
+                raise
+            print(f"[!] 跳过 {path}: {exc}")
+            continue
+        written.append(str(path))
+
     _CODEX_TRUST_CACHE["sig"] = None
     _CODEX_TRUST_CACHE["result"] = None
-    res: Dict[str, Any] = {"ok": True, "installed": not remove, "path": str(path)}
+    res: Dict[str, Any] = {"ok": True, "installed": not remove, "path": written[0] if written else ""}
+    if len(written) > 1:
+        res["paths"] = written
     if not remove:
+        where = "、".join(written) if written else str(_codex_path())
         res["next_step"] = (
-            "已写入 ~/.codex/hooks.json！请先完全退出并重启 Codex，再进入「Codex 设置 → Hooks」"
+            f"已写入 {where}。请先完全退出并重启 Codex，再进入「Codex 设置 → Hooks」"
             "（或在终端 Codex 输入 /hooks）信任所有「Mi Rear AI Pet status」钩子，状态才会开始同步。"
         )
     return res
@@ -745,17 +941,71 @@ WORKBUDDY_EVENTS = (
 
 
 def _workbuddy_path() -> Path:
-    env_dir = os.environ.get("CODEBUDDY_CONFIG_DIR")
+    """WorkBuddy is a separate app with its own config dir. CodeBuddy Code creates
+    ~/.workbuddy/logs internally, so the *directory* alone is not proof that
+    WorkBuddy is installed — require an actual settings.json."""
+    env_dir = os.environ.get("WORKBUDDY_CONFIG_DIR") or os.environ.get("CODEBUDDY_CONFIG_DIR")
     if env_dir:
         return Path(env_dir) / "settings.json"
-    wb_dir = Path.home() / ".workbuddy"
-    if wb_dir.exists():
-        return wb_dir / "settings.json"
-    return Path.home() / ".codebuddy" / "settings.json"
+    for cand in (Path.home() / ".workbuddy", Path.home() / ".workbuddy-ai"):
+        if (cand / "settings.json").exists():
+            return cand / "settings.json"
+    return Path.home() / ".workbuddy" / "settings.json"
+
+
+def _find_workbuddy_binary() -> Optional[str]:
+    """WorkBuddy ships as its own app. A bare ~/.workbuddy directory is NOT proof:
+    CodeBuddy Code creates it for logs/legacy settings, and installing WorkBuddy
+    hooks there makes every CodeBuddy turn report twice (cb + phantom wb)."""
+    for name in ("workbuddy", "WorkBuddy"):
+        found = shutil.which(name)
+        if found:
+            return found
+    candidates: List[str] = []
+    home = Path.home()
+    if os.name == "nt":
+        for base in (os.environ.get("LOCALAPPDATA", ""), os.environ.get("ProgramFiles", "")):
+            if base:
+                candidates.append(os.path.join(base, "Programs", "WorkBuddy", "WorkBuddy.exe"))
+                candidates.append(os.path.join(base, "WorkBuddy", "WorkBuddy.exe"))
+    elif sys.platform == "darwin":
+        candidates.extend(
+            [
+                "/Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy",
+                str(home / "Applications" / "WorkBuddy.app" / "Contents" / "MacOS" / "WorkBuddy"),
+            ]
+        )
+    else:
+        candidates.extend(
+            [
+                str(home / ".local" / "bin" / "workbuddy"),
+                "/usr/local/bin/workbuddy",
+                "/usr/bin/workbuddy",
+                "/opt/WorkBuddy/workbuddy",
+            ]
+        )
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _workbuddy_detected() -> bool:
+    if os.environ.get("WORKBUDDY_CONFIG_DIR"):
+        return True
+    if _find_workbuddy_binary():
+        return True
+    # Electron installs are not always on PATH; a real WorkBuddy home carries an
+    # app payload / device id / database, while a CodeBuddy-created one only has logs.
+    for cand in (Path.home() / ".workbuddy", Path.home() / ".workbuddy-ai"):
+        for marker in ("workbuddy.db", "device-id", "app", "binaries", ".workbuddy-sqlite-migrations"):
+            if (cand / marker).exists():
+                return True
+    return False
 
 
 def _is_workbuddy_installed() -> bool:
-    for p in (_workbuddy_path(), Path.home() / ".codebuddy" / "settings.json", Path.home() / ".workbuddy" / "settings.json"):
+    for p in (_workbuddy_path(), Path.home() / ".workbuddy" / "settings.json"):
         try:
             cfg = _read_json_obj(p)
             hooks = cfg.get("hooks", {})
@@ -829,6 +1079,141 @@ def _configure_workbuddy(remove: bool = False) -> Dict[str, Any]:
     return {"ok": True, "installed": not remove, "path": str(path)}
 
 
+# ================= CODEBUDDY CODE (~/.codebuddy/settings.json) =================
+# CodeBuddy Code uses its own event set: no PostToolUseFailure / PermissionRequest.
+# On Windows its command hooks are executed by Git Bash, hence the bash-safe formatter.
+
+CODEBUDDY_EVENTS = (
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "Notification",
+    "Stop",
+    "SessionStart",
+    "SessionEnd",
+)
+
+CODEBUDDY_MARKER = "Mi Rear AI Pet status (CodeBuddy)"
+
+
+def _codebuddy_path() -> Path:
+    env_dir = os.environ.get("CODEBUDDY_CONFIG_DIR")
+    if env_dir:
+        return Path(env_dir) / "settings.json"
+    return Path.home() / ".codebuddy" / "settings.json"
+
+
+def _is_codebuddy_hook(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("statusMessage") == CODEBUDDY_MARKER:
+        return True
+    return _is_our_command(entry.get("command"), "codebuddy")
+
+
+def _is_our_hook_entry(entry: Any) -> bool:
+    """Any hook that calls our hook_client.py, whatever provider it names.
+
+    Older versions fell back to ~/.codebuddy/settings.json for WorkBuddy, which
+    left `workbuddy` hooks inside the CodeBuddy file. A single CodeBuddy turn then
+    reported twice (cb + wb) and the rear screen showed a phantom WorkBuddy badge,
+    so the CodeBuddy installer now sweeps every one of our entries."""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("statusMessage") in (CODEBUDDY_MARKER, HOOK_MARKER):
+        return True
+    cmd = entry.get("command")
+    return isinstance(cmd, str) and "hook_client.py" in cmd
+
+
+def _is_codebuddy_installed() -> bool:
+    cfg = _read_json_obj(_codebuddy_path())
+    hooks = cfg.get("hooks", {})
+    if not isinstance(hooks, dict):
+        return False
+    for groups in hooks.values():
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            for h in group.get("hooks", []) or []:
+                if _is_codebuddy_hook(h):
+                    return True
+    return False
+
+
+def _configure_codebuddy(remove: bool = False) -> Dict[str, Any]:
+    path = _codebuddy_path()
+    cfg = _read_json_obj(path)
+    if not remove:
+        _backup_once(path, "codebuddy-settings")
+    hooks = cfg.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError(f"Invalid hooks object in {path}")
+
+    for event in CODEBUDDY_EVENTS:
+        groups = hooks.get(event, [])
+        if not isinstance(groups, list):
+            groups = []
+        kept = []
+        for group in groups:
+            if not isinstance(group, dict):
+                kept.append(group)
+                continue
+            sub = group.get("hooks")
+            if not isinstance(sub, list):
+                kept.append(group)
+                continue
+            remaining = [h for h in sub if not _is_our_hook_entry(h)]
+            if remaining:
+                kept.append(dict(group, hooks=remaining))
+        if not remove:
+            kept.append(
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": _format_command_gitbash("codebuddy", event),
+                            "timeout": 2,
+                            "statusMessage": CODEBUDDY_MARKER,
+                        }
+                    ]
+                }
+            )
+        if kept:
+            hooks[event] = kept
+        else:
+            hooks.pop(event, None)
+
+    # Sweep leftovers in events CodeBuddy itself never fires (PostToolUseFailure /
+    # PermissionRequest were written by the WorkBuddy installer before the paths
+    # were separated), otherwise those keep reporting a phantom `wb` badge.
+    for event in [e for e in list(hooks) if e not in CODEBUDDY_EVENTS]:
+        groups = hooks.get(event)
+        if not isinstance(groups, list):
+            continue
+        cleaned = []
+        for group in groups:
+            if not isinstance(group, dict):
+                cleaned.append(group)
+                continue
+            sub = group.get("hooks")
+            if not isinstance(sub, list):
+                cleaned.append(group)
+                continue
+            remaining = [h for h in sub if not _is_our_hook_entry(h)]
+            if remaining:
+                cleaned.append(dict(group, hooks=remaining))
+        if cleaned:
+            hooks[event] = cleaned
+        else:
+            hooks.pop(event, None)
+
+    _atomic_write_json(path, cfg)
+    return {"ok": True, "installed": not remove, "path": str(path)}
+
+
 # ================= DEEPSEEK HARNESS (~/.dsh/profiles/desktop) =================
 
 DSH_PLUGIN_PKG = "@local/mi-rear-pet-status"
@@ -836,11 +1221,29 @@ DSH_PLUGIN_SRC = ROOT_DIR / "adapters" / "dsh-plugin"
 
 
 def _dsh_profile_dirs() -> List[Path]:
-    profiles_root = Path.home() / ".dsh" / "profiles"
+    """Every DSH profile that has a package.json. Profile names are not fixed:
+    besides `desktop` / `web` there are builds such as `dsh-tui`, so scan instead
+    of hardcoding, and let $DSH_PROFILE_DIR point at an explicit one."""
     found: List[Path] = []
+    explicit = os.environ.get("DSH_PROFILE_DIR", "").strip()
+    if explicit:
+        p = Path(os.path.expanduser(explicit))
+        if (p / "package.json").exists():
+            found.append(p)
+    profiles_root = Path.home() / ".dsh" / "profiles"
+    ordered: List[Path] = []
     for name in ("desktop", "web"):
         p = profiles_root / name
         if (p / "package.json").exists():
+            ordered.append(p)
+    try:
+        for p in sorted(profiles_root.iterdir()):
+            if p.is_dir() and (p / "package.json").exists() and p not in ordered:
+                ordered.append(p)
+    except OSError:
+        pass
+    for p in ordered:
+        if p not in found:
             found.append(p)
     return found
 
@@ -929,7 +1332,7 @@ AGENTS = {
     "codex": {
         "name": "Codex",
         "label": "Codex",
-        "detect": lambda: _codex_path().parent.exists(),
+        "detect": lambda: _resolve_codex_home().exists(),
         "path": _codex_path,
         "is_installed": _is_codex_installed,
         "configure": _configure_codex,
@@ -971,14 +1374,22 @@ AGENTS = {
         "name": "WorkBuddy",
         "label": "WorkBuddy",
         "experimental": True,
-        "detect": lambda: (Path.home() / ".workbuddy").exists()
-        or (Path.home() / ".workbuddy-ai").exists()
-        or (Path.home() / ".codebuddy").exists(),
+        "detect": lambda: _workbuddy_detected(),
         "path": _workbuddy_path,
         "is_installed": _is_workbuddy_installed,
         "configure": _configure_workbuddy,
         "auto": True,
         "note": "实验版（未实机验证）：按官方文档接入 Hooks，支持运行中、等待审批、完成与报错",
+    },
+    "codebuddy": {
+        "name": "CodeBuddy Code",
+        "label": "CodeBuddy",
+        "detect": lambda: (Path.home() / ".codebuddy").exists(),
+        "path": _codebuddy_path,
+        "is_installed": _is_codebuddy_installed,
+        "configure": _configure_codebuddy,
+        "auto": True,
+        "note": "按官方 Hook 事件接入，支持运行中、等待确认、完成与中断，自动保留已有配置",
     },
     "cursor": {
         "name": "Cursor",
@@ -1033,6 +1444,53 @@ def get_agents_status() -> List[Dict[str, Any]]:
             }
         )
     return out
+
+
+def cleanup_shadowed_hooks() -> List[str]:
+    """Drop our WorkBuddy hooks from ~/.workbuddy/settings.json when WorkBuddy
+    itself is not installed. CodeBuddy Code also reads that file, so leftover
+    entries there make every CodeBuddy turn show a phantom `wb` badge."""
+    cleaned: List[str] = []
+    if _workbuddy_detected():
+        return cleaned
+    for path in (Path.home() / ".workbuddy" / "settings.json", Path.home() / ".workbuddy-ai" / "settings.json"):
+        try:
+            if not path.exists():
+                continue
+            cfg = _read_json_obj(path)
+            hooks = cfg.get("hooks")
+            if not isinstance(hooks, dict) or not hooks:
+                continue
+            changed = False
+            for event in list(hooks):
+                groups = hooks.get(event)
+                if not isinstance(groups, list):
+                    continue
+                kept = []
+                for group in groups:
+                    if not isinstance(group, dict):
+                        kept.append(group)
+                        continue
+                    sub = group.get("hooks")
+                    if not isinstance(sub, list):
+                        kept.append(group)
+                        continue
+                    remaining = [h for h in sub if not _is_our_hook_entry(h)]
+                    if len(remaining) != len(sub):
+                        changed = True
+                    if remaining:
+                        kept.append(dict(group, hooks=remaining))
+                if kept:
+                    hooks[event] = kept
+                else:
+                    hooks.pop(event, None)
+                    changed = True
+            if changed:
+                _atomic_write_json(path, cfg)
+                cleaned.append(str(path))
+        except Exception:
+            continue
+    return cleaned
 
 
 def install_agent(agent_id: str) -> Dict[str, Any]:

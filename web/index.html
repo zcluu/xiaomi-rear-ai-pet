@@ -612,7 +612,9 @@
       padding: 0 14px;
       pointer-events: none;
       z-index: 5;
-      transition: opacity 0.35s ease;
+      /* transform is animated so the anti burn-in nudge glides instead of
+         snapping 1-5px in a single frame. */
+      transition: opacity 0.35s ease, transform 0.9s ease;
     }
 
     .badge {
@@ -639,6 +641,17 @@
       height: 7px;
       border-radius: 50%;
       flex-shrink: 0;
+    }
+
+    /* Machine name appended to every badge: dimmer than the agent label so the
+       agent still reads first at a glance. */
+    .badge .dev {
+      font-size: 0.8em;
+      font-weight: 500;
+      opacity: 0.6;
+      margin-left: -4px;
+      letter-spacing: 0;
+      white-space: nowrap;
     }
 
     /* Running: sleek active cyan pill */
@@ -744,6 +757,14 @@
       width: 64px;
       height: 64px;
       z-index: 15;
+    }
+
+    /* Full blackout after a long idle period: nothing lit, not even the dot. */
+    #stage.blackout #petCanvas,
+    #stage.blackout #badgeDock,
+    #stage.blackout #idleClock,
+    #stage.blackout #connDot {
+      visibility: hidden !important;
     }
 
     /* ================= DESKTOP CONTROL DOCK ================= */
@@ -999,6 +1020,7 @@
             <option value="antigravity">AGY</option>
             <option value="claude">Claude</option>
             <option value="workbuddy">WorkBuddy</option>
+            <option value="codebuddy">CodeBuddy</option>
             <option value="cursor">Cursor</option>
             <option value="custom">Task</option>
           </select>
@@ -1143,11 +1165,14 @@
       if (isPreview) document.body.classList.add("preview-mode");
 
       // ================= PERSISTED CONFIG =================
+      // Clock defaults differ per device: the desktop console wants it, the
+      // phone rear screen does not (a bright HH:MM on OLED is a burn-in
+      // hotspot). Both sides keep the manual toggle in their settings panel.
       const DEFAULT_CFG = {
         safeLeft: 28,    // % reserved on the left for Xiaomi 17 Pro Max dual camera lenses
         eyeScale: 1.0,
         brightness: 1.0,
-        showClock: true,
+        showClock: isPreview,
         showCutout: true,
       };
 
@@ -1155,6 +1180,14 @@
       try {
         const saved = JSON.parse(localStorage.getItem("mi_rear_pet_cfg_v1") || "{}");
         cfg = { ...DEFAULT_CFG, ...saved };
+        // Older builds hard-defaulted the clock to off, so a stale value may be
+        // sitting in localStorage. Re-seed it once per device from the default
+        // above; afterwards the user's own choice wins.
+        if (!saved.clockSeeded) {
+          cfg.showClock = DEFAULT_CFG.showClock;
+          cfg.clockSeeded = true;
+          localStorage.setItem("mi_rear_pet_cfg_v1", JSON.stringify(cfg));
+        }
       } catch (_) {}
 
       function saveCfg() {
@@ -1171,16 +1204,45 @@
       const cameraOverlay = document.getElementById("cameraOverlay");
 
       // ================= PROVIDER METADATA =================
+      // ================= ACCESS TOKEN (?t=...) =================
+      // Remote hubs require a token; the phone only needs to open the URL once
+      // and the token is remembered in localStorage afterwards.
+      const AUTH_TOKEN = (() => {
+        try {
+          const q = new URLSearchParams(location.search);
+          const t = q.get("t") || q.get("token") || "";
+          if (t) {
+            try { localStorage.setItem("mi_pet_token", t); } catch (_) {}
+            return t;
+          }
+          try { return localStorage.getItem("mi_pet_token") || ""; } catch (_) { return ""; }
+        } catch (_) {
+          return "";
+        }
+      })();
+
+      function apiUrl(path) {
+        if (!AUTH_TOKEN) return path;
+        return path + (path.indexOf("?") >= 0 ? "&" : "?") + "t=" + encodeURIComponent(AUTH_TOKEN);
+      }
+
       const PROVIDER_META = {
-        codex: { label: "Codex" },
-        dsh: { label: "DSH" },
-        antigravity: { label: "AGY" },
-        claude: { label: "Claude" },
-        workbuddy: { label: "WorkBuddy" },
-        cursor: { label: "Cursor" },
-        gemini: { label: "Gemini" },
-        custom: { label: "Task" },
+        codex: { label: "cx" },
+        dsh: { label: "ds" },
+        antigravity: { label: "ag" },
+        claude: { label: "cc" },
+        workbuddy: { label: "wb" },
+        codebuddy: { label: "cb" },
+        cursor: { label: "cu" },
+        gemini: { label: "gm" },
+        grok: { label: "gk" },
+        custom: { label: "ai" },
       };
+
+      // Unknown providers reported from other machines still get a badge.
+      function providerMeta(key) {
+        return PROVIDER_META[key] || { label: String(key || "AI").slice(0, 10) };
+      }
 
       const STATE_PRIORITY = {
         waiting_user: 4,
@@ -1359,45 +1421,123 @@
 
       // ================= BADGE RENDERING (ONLY NON-IDLE AGENTS) =================
       let lastBadgeSignature = "";
+      // A "?" means an agent is blocked on you. Losing that badge after two
+      // minutes would hide which machine is waiting, so it never expires and it
+      // also keeps the screen awake — the pixel jitter is what protects the OLED.
+      let hasWaitingBadge = false;
       function renderBadges() {
         const st = getActiveState();
         const providers = st.providers || {};
-        const entries = Object.entries(providers)
-          .filter(([k, v]) => PROVIDER_META[k] && v && v !== "idle")
-          .sort((a, b) => (STATE_PRIORITY[b[1]] || 0) - (STATE_PRIORITY[a[1]] || 0));
+        const byDevice = st.provider_devices || {};
+
+        // Always show which machine a badge belongs to, even when only one is
+        // active — otherwise there is no way to tell whose task is running.
+        const entries = [];
+        for (const [key, state] of Object.entries(providers)) {
+          if (!state || state === "idle") continue;
+          const perDevice = byDevice[key] || {};
+          const active = Object.entries(perDevice).filter(([, s]) => s && s !== "idle");
+          if (active.length) {
+            for (const [dev, devState] of active) entries.push([key, devState, dev]);
+          } else {
+            entries.push([key, state, ""]);
+          }
+        }
+        entries.sort((a, b) => (STATE_PRIORITY[b[1]] || 0) - (STATE_PRIORITY[a[1]] || 0));
 
         const sig = JSON.stringify(entries) + "|" + cfg.showClock;
         if (sig === lastBadgeSignature) return;
         lastBadgeSignature = sig;
 
         badgeDock.innerHTML = "";
+        badgeCount = entries.length;
+        hasWaitingBadge = entries.some(([, state]) => state === "waiting_user");
 
-        if (entries.length === 0) {
-          badgeDock.style.opacity = "0";
-          idleClock.style.opacity = cfg.showClock ? "1" : "0";
-          return;
-        }
-
-        idleClock.style.opacity = "0";
-        badgeDock.style.opacity = "1";
-
-        for (const [key, state] of entries) {
+        for (const [key, state, device] of entries) {
           const el = document.createElement("div");
           el.className = `badge state-${state}`;
-          const name = PROVIDER_META[key].label;
 
+          // Build with textContent: the device name comes from the hook payload
+          // and must never be interpreted as markup.
+          const head = document.createElement("span");
           if (state === "completed_unread") {
-            el.innerHTML = `<span class="check">✓</span><span>${name}</span>`;
-          } else if (state === "waiting_user") {
-            el.innerHTML = `<span class="dot"></span><span>${name} ?</span>`;
-          } else if (state === "failed") {
-            el.innerHTML = `<span class="dot"></span><span>${name} !</span>`;
+            head.className = "check";
+            head.textContent = "✓";
           } else {
-            el.innerHTML = `<span class="dot"></span><span>${name}</span>`;
+            head.className = "dot";
+          }
+          const main = document.createElement("span");
+          main.textContent = providerMeta(key).label;
+          el.append(head, main);
+
+          if (device) {
+            const dev = document.createElement("span");
+            dev.className = "dev";
+            dev.textContent = `· ${device.slice(0, 10)}`;
+            el.appendChild(dev);
+          }
+          if (state === "waiting_user" || state === "failed") {
+            const mark = document.createElement("span");
+            mark.textContent = state === "waiting_user" ? "?" : "!";
+            el.appendChild(mark);
           }
           badgeDock.appendChild(el);
         }
+        if (badgeCount > 0) jitterBadges();
+        applyVisibility();
       }
+
+      // ================= ANTI BURN-IN JITTER =================
+      // The badges are static text, so on an OLED rear screen the same pixels
+      // would stay lit. Nudge the dock 1-5px up/down/left/right periodically;
+      // still imperceptible, but a wider spread than a single-pixel wobble.
+      // A badge that has to stay put (the "?" waiting for you) is nudged on a
+      // shorter interval so its pixels never settle.
+      function jitterBadges() {
+        const dist = 1 + Math.floor(Math.random() * 5);   // 1..5 px
+        const dirs = [[0, -1], [0, 1], [-1, 0], [1, 0]];
+        const [dx, dy] = dirs[Math.floor(Math.random() * 4)];
+        badgeDock.style.transform = `translate(${dx * dist}px, ${dy * dist}px)`;
+      }
+      setInterval(jitterBadges, 40000);
+
+      // ================= AUTO HIDE / FULL BLACKOUT =================
+      // Badge lifetime belongs to the hub, not to this page: it drops a session
+      // after 2 minutes (completed/failed), 10 minutes (running, refreshed by
+      // every hook) or 12 hours (waiting_user). The page must never expire a
+      // badge on its own — repeated "running" events do not change the snapshot,
+      // so no SSE message arrives and a local 2-minute timer used to hide the
+      // badge of a task that was still working.
+      // Blackout only starts once nothing is on screen for 10 minutes, and it
+      // applies to the phone rear screen only: an OLED needs the burn-in
+      // protection, a desktop monitor does not, so the console never dims.
+      const BLACKOUT_MS = 10 * 60 * 1000;
+      let lastBadgeSeenAt = Date.now();
+      let badgeCount = 0;
+      let blackedOut = false;
+
+      function applyVisibility() {
+        const now = Date.now();
+        if (badgeCount > 0) lastBadgeSeenAt = now;
+        const wantBlack = !isPreview && badgeCount === 0 && now - lastBadgeSeenAt > BLACKOUT_MS;
+        if (wantBlack !== blackedOut) {
+          blackedOut = wantBlack;
+          stage.classList.toggle("blackout", blackedOut);
+        }
+        badgeDock.style.opacity = badgeCount > 0 && !blackedOut ? "1" : "0";
+        idleClock.style.opacity = !blackedOut && badgeCount === 0 && cfg.showClock ? "1" : "0";
+      }
+
+      // Any incoming event restores the screen immediately.
+      function noteActivity() {
+        applyVisibility();
+      }
+      setInterval(applyVisibility, 5000);
+      // A badge that has to stay put for hours (the "?") is nudged more often
+      // than the normal 40s cycle so its pixels never settle.
+      setInterval(() => {
+        if (hasWaitingBadge) jitterBadges();
+      }, 15000);
 
       function updateClock() {
         const d = new Date();
@@ -1414,7 +1554,7 @@
 
       function connectSSE() {
         if (eventSource) eventSource.close();
-        eventSource = new EventSource(isPreview ? "/api/events?role=preview" : "/api/events?role=phone");
+        eventSource = new EventSource(apiUrl(isPreview ? "/api/events?role=preview" : "/api/events?role=phone"));
 
         eventSource.onopen = () => {
           sseConnected = true;
@@ -1426,6 +1566,7 @@
           try {
             const payload = JSON.parse(ev.data);
             liveData = payload;
+            noteActivity();
             processLiveCompletions(payload);
             renderBadges();
             updateBanner();
@@ -1455,7 +1596,7 @@
         }
         const activeList = Object.entries(liveData.providers || {})
           .filter(([, v]) => v !== "idle")
-          .map(([k, v]) => `${PROVIDER_META[k]?.label || k}: ${v}`);
+          .map(([k, v]) => `${providerMeta(k).label}: ${v}`);
         liveBanner.textContent = activeList.length
           ? `实时同步中 · ${activeList.join(" / ")}`
           : "实时同步中 · 所有 AI 助手当前空闲";
@@ -2025,7 +2166,7 @@
 
         const st = getActiveState();
         const combined = st.combined || "idle";
-        const hasBadges = Object.entries(st.providers || {}).some(([k, v]) => PROVIDER_META[k] && v && v !== "idle");
+        const hasBadges = Object.entries(st.providers || {}).some(([, v]) => v && v !== "idle");
         // Refresh badges automatically when transient completion badges expire
         renderBadges();
 
@@ -2839,7 +2980,7 @@
         });
 
         if (qrState.tab === "apk") {
-          if (img) img.src = `/api/qr.svg?data=${encodeURIComponent(qrState.apkUrl)}`;
+          if (img) img.src = apiUrl(`/api/qr.svg?data=${encodeURIComponent(qrState.apkUrl)}`);
           if (label) label.textContent = qrState.apkAvailable
             ? `扫码直装 背屏AI桌宠 (${qrState.apkSizeKb} KB)`
             : "APK 尚未构建";
@@ -2852,7 +2993,7 @@
             link.style.display = qrState.apkAvailable ? "inline-block" : "none";
           }
         } else if (qrState.tab === "shizuku") {
-          if (img) img.src = `/api/qr.svg?data=${encodeURIComponent(qrState.shizukuUrl)}`;
+          if (img) img.src = apiUrl(`/api/qr.svg?data=${encodeURIComponent(qrState.shizukuUrl)}`);
           if (label) label.textContent = qrState.shizukuAvailable
             ? `扫码直装官方 Shizuku v13.6.0 (${qrState.shizukuSizeMb} MB)`
             : "未内置 Shizuku.apk";
@@ -2865,7 +3006,7 @@
             link.style.display = qrState.shizukuAvailable ? "inline-block" : "none";
           }
         } else {
-          if (img) img.src = `/api/qr.svg?data=${encodeURIComponent(qrState.lanUrl)}`;
+          if (img) img.src = apiUrl(`/api/qr.svg?data=${encodeURIComponent(qrState.lanUrl)}`);
           if (label) label.textContent = "扫码直连纯黑背屏网页";
           if (sub) sub.innerHTML = `目标：<code>${qrState.lanUrl}</code><br />适配任意旧手机 / iPhone / iPad 横屏即用`;
           if (link) link.style.display = "none";
@@ -2874,7 +3015,7 @@
 
       async function loadConsoleInfo() {
         try {
-          const r = await fetch("/api/info");
+          const r = await fetch(apiUrl("/api/info"));
           const info = await r.json();
           qrState.lanUrl = info.lan_url || `${location.origin}/`;
           qrState.apkUrl = info.apk_url || `${location.origin}/download/MiRearPet.apk`;
@@ -2897,7 +3038,7 @@
         const listEl = document.getElementById("agentList");
         if (!listEl) return;
         try {
-          const r = await fetch("/api/agents");
+          const r = await fetch(apiUrl("/api/agents"));
           const data = await r.json();
           const agents = Array.isArray(data.agents) ? data.agents : [];
           installedAgentCount = agents.filter((a) => a.installed).length;
@@ -2941,7 +3082,7 @@
               btn.disabled = true;
               btn.textContent = "处理中...";
               try {
-                const resp = await fetch(`/api/agents/${act}`, {
+                const resp = await fetch(apiUrl(`/api/agents/${act}`), {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({ agent: agentId }),
@@ -2988,9 +3129,12 @@
             }
             const providerSel = document.getElementById("testProviderSelect");
             const provider = providerSel ? providerSel.value : "codex";
-            const label = PROVIDER_META[provider]?.label || provider;
+            const label =
+              providerSel && providerSel.selectedIndex >= 0
+                ? providerSel.options[providerSel.selectedIndex].text
+                : provider;
             try {
-              await fetch("/api/test", {
+              await fetch(apiUrl("/api/test"), {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ provider, state }),

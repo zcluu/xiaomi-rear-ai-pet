@@ -15,7 +15,7 @@
 ## Step 1：获取仓库并检查 Python 环境
 1. 若当前工作目录尚未包含 `server.py`，先克隆仓库到用户常用目录（例如 `~/xiaomi-rear-ai-pet`）：
    ```bash
-   git clone https://github.com/nzz0991999-ai/xiaomi-rear-ai-pet.git
+   git clone https://github.com/zcluu/xiaomi-rear-ai-pet.git
    cd xiaomi-rear-ai-pet
    ```
 2. 检查 Python 3：
@@ -103,6 +103,34 @@ curl -s -X POST http://127.0.0.1:8765/api/test -H "Content-Type: application/jso
 最后告知用户两个小技巧：
 - 背屏上 **单指长按 2 秒** 可调出「背屏布局校准」（调节左侧双摄挖孔避让、眼睛大小、亮度、一键重置默认）；
 - 后续如果本仓库发布了新版 APK，手机 App 打开后会自动提示更新（或在右上角点 **「检查更新」** 一键升级）。
+
+---
+
+## 进阶：在其他机器（Linux / macOS / 远程服务器）一键接入
+中枢已部署在公网时，**不需要拷贝任何文件**，在目标机器执行一条命令即可（把 `https://hub.example.com` 换成你自己的中枢地址）：
+
+```bash
+curl -fsSL https://hub.example.com/install.sh | bash
+# 想给这台机器起个背屏上能分辨的名字：
+curl -fsSL https://hub.example.com/install.sh | bash -s -- --device office-pc
+```
+
+Windows（PowerShell）：
+```powershell
+irm https://hub.example.com/install.ps1 | iex
+```
+
+脚本会下载客户端到 `~/.mi-rear-pet/client/`，写入 `~/.mi-rear-pet/config.json`，然后自动检测并接入本机已安装的 Agent。
+**重复执行是安全的**：已存在的钩子会被原样保留，不会破坏 Codex 的 Hook 信任状态。
+
+### 自定义安装路径会被自动识别
+- Codex：优先 `$CODEX_HOME`；若未导出，则顺着 `codex` 启动器（如 `~/.local/bin/codex` 软链）向上找到真正的环境目录（`.../environments/<name>/`，即真正存放 `config.toml` / `hooks.json` 的地方）；最后才回退 `~/.codex`。
+- CodeBuddy：`$CODEBUDDY_CONFIG_DIR` → `~/.codebuddy`
+- Claude：`$CLAUDE_CONFIG_DIR` → `~/.claude`
+- DeepSeek Harness：`$DSH_PROFILE_DIR` → 扫描 `~/.dsh/profiles/*`（`desktop` / `web` / `dsh-tui` 等都支持）
+- 需要强制指定时：`MI_REAR_PET_CODEX_HOME=/path/to/codex-home curl -fsSL .../install.sh | bash`
+
+接入完成后仍需**重启对应 AI 软件**；Codex 还需在 `/hooks` 里信任新条目（首次安装时需要，之后重复安装不会失效）。
 
 ---
 

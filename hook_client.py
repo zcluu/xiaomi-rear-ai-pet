@@ -6,20 +6,61 @@ Never reads, logs, or transmits prompt text, code, or model replies — only opa
 hashed session IDs and high-level lifecycle states (running / waiting_user /
 completed_unread / failed / idle).
 
-Always exits 0 within <= 0.4s even if the local pet server is offline.
+Always exits 0 immediately: the actual HTTP post is handed to a detached child
+process, because some agents (CodeBuddy) kill a hook that runs longer than 2s and
+a TLS handshake to a public hub can easily exceed that on a slow link.
 """
 
 import hashlib
 import json
 import os
+import socket
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 DEFAULT_PORT = int(os.environ.get("MI_REAR_PET_PORT", "8765"))
-ENDPOINT = f"http://127.0.0.1:{DEFAULT_PORT}/api/event"
-TIMEOUT_SEC = 0.35
+CONFIG_PATH = Path.home() / ".mi-rear-pet" / "config.json"
+
+
+def _load_hub_config() -> dict:
+    """Resolve the hub endpoint: environment variables win, then a config file.
+
+    Drop this file plus ~/.mi-rear-pet/config.json on any machine and its agents
+    will report to the shared hub, no environment plumbing required.
+    """
+    env_url = os.environ.get("MI_REAR_PET_URL", "").strip()
+    env_token = os.environ.get("MI_REAR_PET_TOKEN", "").strip()
+    env_device = os.environ.get("MI_REAR_PET_DEVICE", "").strip()
+    if env_url:
+        return {"url": env_url, "token": env_token, "device": env_device}
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {
+                "url": str(data.get("url") or "").strip(),
+                "token": str(data.get("token") or "").strip(),
+                "device": env_device or str(data.get("device") or "").strip(),
+            }
+    except Exception:
+        pass
+    return {"url": "", "token": "", "device": env_device}
+
+
+_HUB = _load_hub_config()
+BASE_URL = _HUB["url"].rstrip("/")
+ENDPOINT = f"{BASE_URL}/api/event" if BASE_URL else f"http://127.0.0.1:{DEFAULT_PORT}/api/event"
+TOKEN = _HUB["token"]
+DEVICE = (_HUB["device"] or socket.gethostname().split(".")[0])[:32]
+_REMOTE = bool(BASE_URL) and not BASE_URL.startswith(("http://127.0.0.1", "http://localhost"))
+# The child that actually posts is detached, so nothing waits on it and it can
+# afford to be patient: a round trip through a public CDN measured 1.2-2.6s from
+# mainland China, which is exactly what used to blow the agent's 2s hook budget.
+TIMEOUT_SEC = 10.0 if _REMOTE else 1.0
+_SYNC = os.environ.get("MI_REAR_PET_SYNC", "").strip() not in ("", "0", "false")
 
 
 def _short_hash(raw: str) -> str:
@@ -137,6 +178,29 @@ def map_event(provider: str, event: str, payload: dict):
             return ("idle", True)
         return None
 
+    if p == "codebuddy":
+        if event == "UserPromptSubmit":
+            return ("running", False)
+        if event == "PreToolUse":
+            tool = str(payload.get("tool_name") or "")
+            if tool in ("AskUserQuestion", "ask_user_question"):
+                return ("waiting_user", False)
+            return ("running", False)
+        if event == "PostToolUse":
+            return ("running", False)
+        if event == "Notification":
+            ntype = str(payload.get("notification_type", "")).lower()
+            # Only a real permission prompt means "needs you". idle_prompt fires
+            # ~60s after a task finishes and must NOT override completed_unread.
+            if ntype in ("permission_prompt", "elicitation_dialog"):
+                return ("waiting_user", False)
+            return None
+        if event == "Stop":
+            return ("completed_unread", True)
+        if event in ("SessionStart", "SessionEnd"):
+            return ("idle", False)
+        return None
+
     if p == "workbuddy":
         if event in ("UserPromptSubmit", "PreToolUse", "PostToolUse"):
             return ("running", False)
@@ -177,19 +241,60 @@ def map_event(provider: str, event: str, payload: dict):
 
 def _post_event(body: dict) -> None:
     raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    # A custom UA matters: Cloudflare/WAF in front of a public hub rejects the
+    # default "Python-urllib/x.y" agent with 403.
+    headers = {"Content-Type": "application/json", "User-Agent": "MiRearPet/2.2"}
+    if TOKEN:
+        headers["Authorization"] = f"Bearer {TOKEN}"
     req = urllib.request.Request(
         ENDPOINT,
         data=raw,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
+    # Two attempts: a dropped lifecycle event leaves the rear screen showing a
+    # stale state until the next one arrives, so it is worth one retry.
+    for attempt in (0, 1):
+        try:
+            # Bypass any HTTP(S) proxy for localhost!
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=TIMEOUT_SEC):
+                return
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.3)
+
+
+def _dispatch(body: dict) -> None:
+    """Report an event without ever blocking the agent.
+
+    The hook process the agent launched only spawns a detached child and exits;
+    the child owns the network call. If spawning fails for any reason we fall
+    back to a short synchronous post so events are still delivered.
+    """
+    if _SYNC:
+        _post_event(body)
+        return
     try:
-        # Bypass any HTTP(S) proxy for localhost!
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=TIMEOUT_SEC):
-            pass
+        kwargs = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = 0x00000008  # DETACHED_PROCESS
+        else:
+            kwargs["start_new_session"] = True
+        child = subprocess.Popen(
+            [sys.executable or "python3", os.path.abspath(__file__), "--emit"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            **kwargs,
+        )
+        child.stdin.write(json.dumps(body).encode("utf-8"))
+        child.stdin.close()
+        return
     except Exception:
         pass
+    _post_event(body)
 
 
 def _emit_required_stdout(provider: str, event: str) -> None:
@@ -209,6 +314,13 @@ def _emit_required_stdout(provider: str, event: str) -> None:
 
 
 def main() -> None:
+    # Detached worker mode: the event body arrives on stdin, we only post it.
+    if len(sys.argv) >= 2 and sys.argv[1] == "--emit":
+        body = _read_stdin_json()
+        if body:
+            _post_event(body)
+        return
+
     if len(sys.argv) < 3:
         sys.exit(0)
     provider = sys.argv[1].strip().lower()
@@ -219,13 +331,14 @@ def main() -> None:
         mapped = map_event(provider, event, payload)
         if mapped is not None:
             state, is_completion = mapped
-            _post_event(
+            _dispatch(
                 {
                     "provider": provider,
                     "state": state,
                     "event": event,
                     "session": _extract_session_id(provider, payload),
                     "turn": _extract_turn_id(payload),
+                    "device": DEVICE,
                     "completion": is_completion,
                     "at": time.time(),
                 }
