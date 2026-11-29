@@ -643,9 +643,9 @@
       flex-shrink: 0;
     }
 
-    /* Machine name appended to every badge: dimmer than the agent label so the
-       agent still reads first at a glance. */
-    .badge .dev {
+    /* Agent label trails the machine name: dimmer and smaller, so at a glance
+       you read which machine needs you first, then which tool it is. */
+    .badge .agent {
       font-size: 0.8em;
       font-weight: 500;
       opacity: 0.6;
@@ -1467,14 +1467,15 @@
             head.className = "dot";
           }
           const main = document.createElement("span");
-          main.textContent = providerMeta(key).label;
+          main.textContent = device ? device.slice(0, 10) : providerMeta(key).label;
           el.append(head, main);
 
+          // Machine name first (full size), agent tag after it in a dimmer style.
           if (device) {
-            const dev = document.createElement("span");
-            dev.className = "dev";
-            dev.textContent = `· ${device.slice(0, 10)}`;
-            el.appendChild(dev);
+            const tag = document.createElement("span");
+            tag.className = "agent";
+            tag.textContent = `· ${providerMeta(key).label}`;
+            el.appendChild(tag);
           }
           if (state === "waiting_user" || state === "failed") {
             const mark = document.createElement("span");
