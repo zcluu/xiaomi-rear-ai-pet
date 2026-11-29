@@ -961,6 +961,7 @@
           <span id="deskBrightVal">100%</span>
         </label>
         <button class="btn" id="deskClockToggle">空闲时钟: 开</button>
+        <button class="btn" id="deskQuipToggle">毒鸡汤: 开</button>
         <button class="btn" id="deskCutoutToggle">显示挖孔框</button>
         <button class="btn" id="deskResetBtn">重置默认</button>
       </div>
@@ -1149,6 +1150,10 @@
         <button class="btn" id="mobClockToggle">开</button>
       </div>
       <div class="modal-row">
+        <span>完成时毒鸡汤</span>
+        <button class="btn" id="mobQuipToggle">开</button>
+      </div>
+      <div class="modal-row">
         <span>全屏 / 防息屏</span>
         <button class="btn active" id="mobFullscreenBtn">进入全屏</button>
       </div>
@@ -1201,6 +1206,7 @@
         brightness: 1.0,
         showClock: isPreview,
         showCutout: true,
+        showQuips: true,
       };
 
       let cfg = { ...DEFAULT_CFG };
@@ -1500,6 +1506,7 @@
           document.getElementById("deskBright").value = cfg.brightness;
           document.getElementById("deskBrightVal").textContent = `${Math.round(cfg.brightness * 100)}%`;
           document.getElementById("deskClockToggle").textContent = `空闲时钟: ${cfg.showClock ? "开" : "关"}`;
+          document.getElementById("deskQuipToggle").textContent = `毒鸡汤: ${cfg.showQuips ? "开" : "关"}`;
           document.getElementById("deskCutoutToggle").classList.toggle("active", cfg.showCutout);
         }
 
@@ -1511,6 +1518,7 @@
         document.getElementById("mobBright").value = cfg.brightness;
         document.getElementById("mobBrightVal").textContent = `${Math.round(cfg.brightness * 100)}%`;
         document.getElementById("mobClockToggle").textContent = cfg.showClock ? "开" : "关";
+        document.getElementById("mobQuipToggle").textContent = cfg.showQuips ? "开" : "关";
 
         resizeCanvas();
         renderBadges();
@@ -1753,6 +1761,17 @@
         failed:           { r: 255, g: 72,  b: 92  }, // crimson alert
         petted:           { r: 80,  g: 248, b: 255 },
       };
+
+      // 本地毒鸡汤词库：完成时随机蹦一句，几秒后淡出。纯本地，不联网、不调模型。
+      const QUIPS = [
+        "又行了是吧", "这就搞定了？", "别太努力，会秃", "今天也凑合",
+        "可以，但没必要", "歇会儿，不急", "你以为你在卷谁", "好歹是做完了",
+        "别高兴太早", "效率挺高，代价呢", "有点东西，但不多", "牛，但别飘",
+        "先别浪，还有下一个", "今日份努力已到账", "就这？", "行吧，算你赢",
+        "完成 ≠ 有用", "摸鱼被我看到了", "别卷了，回家吧", "辛苦了，虽然没人看见",
+        "干的不错，明天继续", "这速度，甲方满意吗", "别问，问就是完成了", "勉强合格",
+      ];
+      let lastQuip = -1;
 
       // Smooth animated cyber-eye + bold sculpted floating brow state
       const anim = {
@@ -2336,6 +2355,17 @@
               spawnParticle("spark", cw * 0.5 + (Math.random() - 0.5) * cw * 0.48, ch * 0.36, {
                 vx: (Math.random() - 0.5) * 55,
                 vy: -32 - Math.random() * 32,
+              });
+            }
+            if (cfg.showQuips) {
+              let qi = Math.floor(Math.random() * QUIPS.length);
+              if (qi === lastQuip) qi = (qi + 1) % QUIPS.length;
+              lastQuip = qi;
+              const qMin = Math.min(cw, ch);
+              spawnParticle("quip", cw * 0.5, ch * 0.74, {
+                text: QUIPS[qi],
+                size: Math.max(16, qMin * 0.042),
+                vy: -8, gravity: 0, decay: 0.28,
               });
             }
           } else if (combined === "failed") {
@@ -2939,7 +2969,11 @@
           ctx.fillStyle = p.color || colorCss;
           ctx.shadowColor = p.color || glowCss;
           ctx.shadowBlur = 12;
-          if (p.type === "text" && p.text) {
+          if (p.type === "quip" && p.text) {
+            ctx.font = `600 ${Math.round(p.size)}px -apple-system, "PingFang SC", sans-serif`;
+            ctx.textAlign = "center";
+            ctx.fillText(p.text, p.x, p.y);
+          } else if (p.type === "text" && p.text) {
             ctx.font = `700 ${Math.round(p.size * 1.45)}px -apple-system, sans-serif`;
             ctx.fillText(p.text, p.x, p.y);
           } else if (p.type === "z") {
@@ -2988,6 +3022,11 @@
       });
       document.getElementById("deskClockToggle")?.addEventListener("click", () => {
         cfg.showClock = !cfg.showClock;
+        saveCfg();
+        applyConfig();
+      });
+      document.getElementById("deskQuipToggle")?.addEventListener("click", () => {
+        cfg.showQuips = !cfg.showQuips;
         saveCfg();
         applyConfig();
       });
@@ -3041,6 +3080,11 @@
       });
       document.getElementById("mobClockToggle").addEventListener("click", () => {
         cfg.showClock = !cfg.showClock;
+        saveCfg();
+        applyConfig();
+      });
+      document.getElementById("mobQuipToggle").addEventListener("click", () => {
+        cfg.showQuips = !cfg.showQuips;
         saveCfg();
         applyConfig();
       });
