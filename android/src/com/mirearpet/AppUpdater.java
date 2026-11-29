@@ -270,6 +270,18 @@ public final class AppUpdater {
                 MAIN.post(() -> cb.onProgress("下载完成 (" + (apkBytes.length / 1024) + " KB)，正在拉起安装..."));
                 DiagLog.log("Install", "下载完成 size=" + apkBytes.length + " bytes");
 
+                // Silent self-update when Shizuku is up (rear-screen users always
+                // have it running). Otherwise fall through to the system installer.
+                if (ShizukuBridge.isBinderAlive() && ShizukuBridge.isPermissionGranted()) {
+                    MAIN.post(() -> cb.onProgress("正在静默安装 " + label + "..."));
+                    ShizukuBridge.ShellResult r = ShizukuBridge.installApkBytes(apkBytes);
+                    DiagLog.log("Install", "pm install ok=" + r.ok + " exit=" + r.exitCode + " out=" + r.output);
+                    if (r.ok) {
+                        MAIN.post(() -> cb.onDone(true, "已静默更新到 " + label + "，请重新打开 App"));
+                        return;
+                    }
+                }
+
                 PackageInstaller installer = app.getPackageManager().getPackageInstaller();
                 PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
                         PackageInstaller.SessionParams.MODE_FULL_INSTALL);

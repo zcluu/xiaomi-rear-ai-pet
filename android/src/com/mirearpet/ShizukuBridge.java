@@ -16,6 +16,7 @@ import android.view.Display;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -298,6 +299,57 @@ public final class ShizukuBridge {
             } catch (Throwable ignored) {}
             int code = proc.waitFor();
             return new ShellResult(code == 0, code, sb.toString().trim());
+        } catch (Throwable t) {
+            lastError = String.valueOf(t.getMessage());
+            return new ShellResult(false, -1, lastError);
+        } finally {
+            if (proc != null) {
+                try {
+                    proc.destroy();
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /**
+     * Silent self-update: `pm install -r -S <size>` reads the APK from stdin, so
+     * the shell never needs a readable path (app-private cache is not readable
+     * by the shell user). The installer kills our process on success, so callers
+     * must not rely on anything after this returns true.
+     */
+    public static ShellResult installApkBytes(byte[] apk) {
+        IShizukuService s = service;
+        if (s == null || !isBinderAlive() || !isPermissionGranted()) {
+            return new ShellResult(false, -1, "Shizuku 未就绪");
+        }
+        IRemoteProcess proc = null;
+        try {
+            proc = s.newProcess(new String[]{"sh", "-c", "pm install -r -S " + apk.length}, null, null);
+            if (proc == null) {
+                return new ShellResult(false, -1, "newProcess 返回空");
+            }
+            ParcelFileDescriptor stdin = proc.getOutputStream();
+            if (stdin == null) {
+                return new ShellResult(false, -1, "无法写入安装包");
+            }
+            try (OutputStream os = new ParcelFileDescriptor.AutoCloseOutputStream(stdin)) {
+                os.write(apk);
+                os.flush();
+            }
+            int code = proc.waitFor();
+            StringBuilder sb = new StringBuilder();
+            ParcelFileDescriptor[] streams = {proc.getInputStream(), proc.getErrorStream()};
+            for (ParcelFileDescriptor fd : streams) {
+                if (fd == null) continue;
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(
+                        new ParcelFileDescriptor.AutoCloseInputStream(fd)))) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line).append('\n');
+                } catch (Throwable ignored) {}
+            }
+            String out = sb.toString().trim();
+            boolean ok = code == 0 && out.toLowerCase().contains("success");
+            return new ShellResult(ok, code, out);
         } catch (Throwable t) {
             lastError = String.valueOf(t.getMessage());
             return new ShellResult(false, -1, lastError);

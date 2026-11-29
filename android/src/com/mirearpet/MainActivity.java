@@ -61,6 +61,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     private Switch guardSwitch;
     private List<LanDiscovery.DiscoveredHost> lastHosts;
     private AppUpdater.UpdateInfo pendingUpdate;
+    private boolean autoUpdateStarted = false;
 
     // Non-stacking, rate-limited Toast state
     private Toast activeToast;
@@ -568,7 +569,15 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
                 pendingUpdate = info;
                 updateBannerBtn.setText("✨ 发现新版本 v" + info.remoteVersionName + " · 点击立即更新");
                 updateBannerBtn.setVisibility(View.VISIBLE);
-                if (manual) showToast("发现新版本 v" + info.remoteVersionName + "，点顶部紫色条立即更新");
+                if (manual) {
+                    showToast("发现新版本 v" + info.remoteVersionName + "，点顶部紫色条立即更新");
+                } else if (!autoUpdateStarted
+                        && ShizukuBridge.isBinderAlive() && ShizukuBridge.isPermissionGranted()) {
+                    // Shizuku can install silently, so update on open instead of
+                    // nagging. Without it we keep the banner and let the user tap.
+                    autoUpdateStarted = true;
+                    startPendingUpdate();
+                }
             } else {
                 pendingUpdate = null;
                 updateBannerBtn.setVisibility(View.GONE);
