@@ -270,6 +270,11 @@ class UniversalStatusHub:
         self._agy_ax_waiting = False
         self._agy_ax_next_check = 0.0
         self._agy_ax_backoff_until = 0.0
+        # "Today" counters shown in the phone's calibration drawer. In-memory on
+        # purpose: a hub restart just starts the day over, nothing is persisted.
+        self._stats_date = ""
+        self._stats_completed = 0
+        self._stats_waiting = 0
         self._last_payload_str = ""
         self._current = self._build_snapshot()
         self._stop_event = threading.Event()
@@ -300,6 +305,13 @@ class UniversalStatusHub:
         with self._lock:
             key = (provider, session)
             old = self._sessions.get(key)
+            # Console test events must not inflate the daily counters.
+            counted = session != "console-test"
+            today = time.strftime("%Y-%m-%d", time.localtime(now))
+            if counted and today != self._stats_date:
+                self._stats_date = today
+                self._stats_completed = 0
+                self._stats_waiting = 0
             self._sessions[key] = {
                 "provider": provider,
                 "state": state,
@@ -308,10 +320,14 @@ class UniversalStatusHub:
                 "event": event_name,
                 "device": device,
             }
+            if counted and state == "waiting_user" and (not old or old.get("state") != "waiting_user"):
+                self._stats_waiting += 1
             if is_completion:
                 old_turn = old.get("completed_turn") if old else None
                 if not turn or turn != old_turn:
                     self._completion_seq += 1
+                    if counted:
+                        self._stats_completed += 1
                     self._completions.append(
                         {
                             "provider": provider,
@@ -412,6 +428,11 @@ class UniversalStatusHub:
                 "completions": list(self._completions[-16:]),
                 "connected_phones": phone_count,
                 "connected_clients": total_clients,
+                "stats": {
+                    "date": self._stats_date,
+                    "completed": self._stats_completed,
+                    "waiting": self._stats_waiting,
+                },
                 "server_time": now,
             }
 
@@ -425,6 +446,7 @@ class UniversalStatusHub:
             "completion_epoch": snap.get("completion_epoch", ""),
             "completion_seqs": seqs,
             "connected_phones": snap.get("connected_phones", 0),
+            "stats": snap.get("stats", {}),
         }
         return json.dumps(key_obj, sort_keys=True)
 

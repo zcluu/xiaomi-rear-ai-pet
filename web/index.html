@@ -1152,6 +1152,10 @@
         <span>全屏 / 防息屏</span>
         <button class="btn active" id="mobFullscreenBtn">进入全屏</button>
       </div>
+      <div class="modal-row">
+        <span>今天</span>
+        <span id="mobStatsVal" style="font-size:12px; color:rgba(255,255,255,0.7); letter-spacing:0.3px;">完成 0 · 等待 0</span>
+      </div>
       <div style="font-size:10px; color:rgba(255,255,255,0.45); line-height:1.4;">
         单击互动 · 左右轻滑触发超频/无语彩蛋 · 单指长按 2 秒唤出校准
       </div>
@@ -1252,6 +1256,53 @@
         return path + (path.indexOf("?") >= 0 ? "&" : "?") + "t=" + encodeURIComponent(AUTH_TOKEN);
       }
 
+      // Status alerts go out as real Android notifications, so the phone decides
+      // whether anything happens: silent mode mutes them, vibrate mode only
+      // buzzes, DND drops them. Nothing here plays audio or forces a vibration.
+      function notifyAgent(state, detail) {
+        if (isPreview) return;
+        try {
+          if (window.MiRearPet && typeof window.MiRearPet.notifyAgent === "function") {
+            window.MiRearPet.notifyAgent(state, detail || "");
+          }
+        } catch (_) {}
+      }
+
+      // "cx · vipa-151，cc · zclu" — what the notification body shows.
+      function statusSummary(state) {
+        const st = getActiveState();
+        const parts = [];
+        for (const [p, s] of Object.entries(st.providers || {})) {
+          if (s !== state) continue;
+          const per = (st.provider_devices || {})[p] || {};
+          const devs = Object.entries(per).filter(([, ds]) => ds === state).map(([d]) => d);
+          parts.push(devs.length ? `${devs.join("/")} · ${providerMeta(p).label}` : providerMeta(p).label);
+        }
+        return parts.join("，");
+      }
+
+      // "完成 12 · 等待 3" for the calibration drawer. Counted by the hub, reset
+      // at local midnight, in memory only.
+      function renderStats() {
+        const el = document.getElementById("mobStatsVal");
+        if (!el) return;
+        const s = (liveData && liveData.stats) || {};
+        el.textContent = `完成 ${s.completed || 0} · 等待 ${s.waiting || 0}`;
+      }
+
+      // Mark the finished/failed badges as read. /api/ack flips those sessions to
+      // idle on the hub, so every screen clears at once.
+      function acknowledgeAll() {
+        const st = getActiveState();
+        const pending = Object.values(st.providers || {}).some(
+          (v) => v === "completed_unread" || v === "failed"
+        );
+        if (!pending) return;
+        for (const key of Object.keys(transientCompletedUntil)) delete transientCompletedUntil[key];
+        celebrateBurstUntil = 0;
+        fetch(apiUrl("/api/ack"), { method: "POST" }).catch(() => {});
+      }
+
       const PROVIDER_META = {
         codex: { label: "cx" },
         dsh: { label: "ds" },
@@ -1317,6 +1368,7 @@
         }
 
         let gotNew = false;
+        const finished = [];
         for (const item of list) {
           if (typeof item.sequence === "number" && item.sequence > seenCompletionSeq) {
             seenCompletionSeq = item.sequence;
@@ -1324,30 +1376,23 @@
             if (p && PROVIDER_META[p]) {
               transientCompletedUntil[p] = nowPerf + 8000;
               gotNew = true;
+              if (!finished.includes(p)) finished.push(p);
             }
           }
         }
         if (gotNew) {
           const isBusyElsewhere = payload.combined === "running";
           celebrateBurstUntil = Math.max(celebrateBurstUntil, nowPerf + (isBusyElsewhere ? 4000 : 6500));
-          // Elastic joyful pop + emerald completion sparks!
+          // Elastic joyful pop + a firework burst for the finished task.
           if (typeof anim !== "undefined" && anim.bounceY) {
             anim.bounceY.vel -= 190;
             anim.squashX.vel += 2.0;
             anim.squashY.vel -= 2.0;
           }
-          if (typeof spawnParticle === "function" && typeof cw === "number") {
-            const winGlyphs = ["✓", "✦", "◆"];
-            for (let i = 0; i < 6; i++) {
-              spawnParticle("text", cw * 0.5 + (Math.random() - 0.5) * cw * 0.48, ch * 0.36, {
-                text: winGlyphs[i % winGlyphs.length],
-                vx: (Math.random() - 0.5) * 60,
-                vy: -32 - Math.random() * 30,
-                size: 9 + Math.random() * 4,
-                color: "rgba(64, 248, 166, 0.95)",
-              });
-            }
+          if (typeof spawnFireworks === "function" && typeof cw === "number") {
+            spawnFireworks();
           }
+          notifyAgent("completed_unread", finished.map((p) => providerMeta(p).label).join("/"));
         }
       }
 
@@ -1596,6 +1641,7 @@
             noteActivity();
             processLiveCompletions(payload);
             renderBadges();
+            renderStats();
             updateBanner();
             if (isPreview) updatePhoneConnIndicator(payload.connected_phones || 0);
           } catch (_) {}
@@ -1703,6 +1749,7 @@
       let lastTs = performance.now();
       let idleStart = performance.now();
       let prevCombined = "idle";
+      let hapticsReady = false;   // no buzzing for states inherited at page load
       let nextBlinkAt = performance.now() + 2400;
       let blinkPhase = 0;
       let doubleBlinkQueued = false;
@@ -1743,6 +1790,34 @@
 
       function spawnRipple(x, y, maxR = 72, color = null) {
         ripples.push({ x, y, r: 8, maxR, life: 1.0, color });
+      }
+
+      // Two small firework bursts when a task finishes: plain colored dots with
+      // gravity, which the particle renderer already knows how to draw.
+      function spawnFireworks() {
+        const palette = [
+          "rgba(64, 248, 166, 0.95)",
+          "rgba(120, 255, 225, 0.90)",
+          "rgba(255, 214, 110, 0.90)",
+          "rgba(150, 205, 255, 0.90)",
+        ];
+        for (let burst = 0; burst < 2; burst++) {
+          const bx = cw * (burst ? 0.32 : 0.68);
+          const by = ch * (burst ? 0.30 : 0.37);
+          const n = 13;
+          for (let i = 0; i < n; i++) {
+            const angle = (Math.PI * 2 * i) / n + Math.random() * 0.35;
+            const speed = 55 + Math.random() * 75;
+            spawnParticle("dot", bx, by, {
+              vx: Math.cos(angle) * speed,
+              vy: Math.sin(angle) * speed,
+              gravity: 95,
+              decay: 0.55 + Math.random() * 0.30,
+              size: 3,
+              color: palette[i % palette.length],
+            });
+          }
+        }
       }
 
       // Single-tap & horizontal swipe trigger state-aware interactions (avoids HyperOS double-tap!)
@@ -1804,12 +1879,18 @@
 
       function triggerTapInteraction(px, py, isSwipe = false) {
         const now = performance.now();
+        const sinceLastTap = now - lastTapAt;
         const normX = Math.max(-1, Math.min(1, (px / Math.max(1, cw) - 0.5) * 2));
         const normY = Math.max(-1, Math.min(1, (py / Math.max(1, ch) - 0.5) * 2));
         const side = normX < 0 ? -1 : 1;
 
+        // A quick second tap means "seen it": clear the ✓ / ! badge right away
+        // instead of waiting out the 2-minute expiry. The normal tap reaction
+        // still plays, so it reads as a double blink followed by a tidy-up.
+        if (sinceLastTap < 320 && !isSwipe) acknowledgeAll();
+
         // Wider combo window (2.6s) so slow taps (>0.6s apart, never triggering HyperOS double-tap!) still combo
-        tapCombo = (now - lastTapAt < 2600) ? Math.min(tapCombo + 1, 5) : 1;
+        tapCombo = (sinceLastTap < 2600) ? Math.min(tapCombo + 1, 5) : 1;
         lastTapAt = now;
 
         const st = getActiveState();
@@ -2216,6 +2297,9 @@
             anim.squashX.vel -= 1.8;
             anim.squashY.vel += 2.0;
             nextWaitHopAt = now + 1800;
+            // Two pulses: something is blocked on you. Skipped on the first
+            // frame so relaunching the app does not buzz for an old question.
+            if (hapticsReady) notifyAgent("waiting_user", statusSummary("waiting_user"));
           } else if (combined === "completed_unread") {
             anim.bounceY.vel -= 200;
             anim.squashX.vel += 2.2;
@@ -2845,6 +2929,7 @@
           ctx.restore();
         }
 
+        hapticsReady = true;
         requestAnimationFrame(tick);
       }
 
@@ -2894,7 +2979,10 @@
 
       // ================= PHONE SETTINGS MODAL EVENTS =================
       const modal = document.getElementById("settingsModal");
-      function openSettingsModal() { modal.classList.add("open"); }
+      function openSettingsModal() {
+        renderStats();
+        modal.classList.add("open");
+      }
       function closeSettingsModal() { modal.classList.remove("open"); }
 
       document.getElementById("closeModalBtn").addEventListener("click", closeSettingsModal);

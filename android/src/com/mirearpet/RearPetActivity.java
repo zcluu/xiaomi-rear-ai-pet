@@ -1,9 +1,15 @@
 package com.mirearpet;
 
 import android.app.Activity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.media.RingtoneManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -13,6 +19,7 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -198,6 +205,10 @@ public class RearPetActivity extends Activity {
         ws.setUseWideViewPort(true);
         ws.setLoadWithOverviewMode(true);
 
+        // Lets the page raise a real system notification instead of playing its
+        // own sound: silent / vibrate / DND then apply as the user expects.
+        webView.addJavascriptInterface(new StatusBridge(), "MiRearPet");
+
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
@@ -231,13 +242,76 @@ public class RearPetActivity extends Activity {
         webView.loadUrl(currentUrl);
     }
 
+    /** JS bridge exposed to the page as window.MiRearPet. */
+    public class StatusBridge {
+        @JavascriptInterface
+        public void notifyAgent(String state, String detail) {
+            postStatusNotification(state, detail);
+        }
+    }
+
+    private static final String ALERT_CHANNEL_ID = "mi_rear_pet_alert";
+    private static final int ALERT_NOTIFICATION_ID = 2001;
+    private boolean alertChannelReady = false;
+
+    /**
+     * Post a short system notification instead of playing audio ourselves.
+     *
+     * The channel is what carries the sound and the vibration pattern, so the
+     * phone decides: silent mode mutes it, vibrate mode only buzzes, DND drops
+     * it. Nothing here bypasses the ringer, and nothing uses a media stream.
+     */
+    private void postStatusNotification(String state, String detail) {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            ensureAlertChannel(nm);
+
+            boolean waiting = "waiting_user".equals(state);
+            String title = waiting ? "AI 正在等你确认" : "任务完成";
+            String text = (detail == null || detail.trim().isEmpty())
+                    ? (waiting ? "有 Agent 在等待你的输入" : "Agent 已完成本轮任务")
+                    : detail.trim();
+
+            PendingIntent openApp = PendingIntent.getActivity(
+                    this, 11, new Intent(this, MainActivity.class),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+            Notification n = new Notification.Builder(this, ALERT_CHANNEL_ID)
+                    .setContentTitle(title)
+                    .setContentText(text)
+                    .setSmallIcon(R.drawable.ic_launcher)
+                    .setContentIntent(openApp)
+                    .setAutoCancel(true)
+                    .setShowWhen(false)
+                    .setTimeoutAfter(waiting ? 8000L : 5000L)
+                    .build();
+            nm.notify(ALERT_NOTIFICATION_ID + (waiting ? 0 : 1), n);
+        } catch (Throwable t) {
+            DiagLog.log("Notify", "post failed: " + t);
+        }
+    }
+
+    private void ensureAlertChannel(NotificationManager nm) {
+        if (alertChannelReady) return;
+        NotificationChannel ch = new NotificationChannel(
+                ALERT_CHANNEL_ID, "AI 状态提醒", NotificationManager.IMPORTANCE_DEFAULT);
+        ch.setDescription("AI 助手需要你确认，或任务完成时的提示");
+        ch.enableVibration(true);
+        ch.setVibrationPattern(new long[]{0, 90, 70, 90});
+        ch.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION), null);
+        ch.enableLights(false);
+        ch.setShowBadge(false);
+        nm.createNotificationChannel(ch);
+        alertChannelReady = true;
+    }
+
     private void showReconnectOverlay() {
         handler.removeCallbacks(retryRunnable);
         statusOverlay.setText("等待连接电脑端 AI 桌宠服务...\n" + currentUrl + "\n（3 秒后自动重连，点击立即重试）");
         statusOverlay.setVisibility(View.VISIBLE);
         handler.postDelayed(retryRunnable, 3000);
     }
-
     private void extractUrlFromIntent(Intent intent) {
         String url = intent != null ? intent.getStringExtra("url") : null;
         if (url == null || url.trim().isEmpty()) {
