@@ -9,11 +9,14 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.media.AudioManager;
 import android.media.RingtoneManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -262,34 +265,86 @@ public class RearPetActivity extends Activity {
      * it. Nothing here bypasses the ringer, and nothing uses a media stream.
      */
     private void postStatusNotification(String state, String detail) {
+        String result;
         try {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm == null) return;
+            if (nm == null) {
+                reportNotify("no-service");
+                return;
+            }
             ensureAlertChannel(nm);
 
             boolean waiting = "waiting_user".equals(state);
-            String title = waiting ? "AI 正在等你确认" : "任务完成";
-            String text = (detail == null || detail.trim().isEmpty())
-                    ? (waiting ? "有 Agent 在等待你的输入" : "Agent 已完成本轮任务")
-                    : detail.trim();
+            boolean canNotify = nm.areNotificationsEnabled();
+            NotificationChannel ch = nm.getNotificationChannel(ALERT_CHANNEL_ID);
+            if (canNotify && ch != null && ch.getImportance() == NotificationManager.IMPORTANCE_NONE) {
+                canNotify = false;
+            }
 
-            PendingIntent openApp = PendingIntent.getActivity(
-                    this, 11, new Intent(this, MainActivity.class),
-                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            if (canNotify) {
+                String title = waiting ? "AI 正在等你确认" : "任务完成";
+                String text = (detail == null || detail.trim().isEmpty())
+                        ? (waiting ? "有 Agent 在等待你的输入" : "Agent 已完成本轮任务")
+                        : detail.trim();
 
-            Notification n = new Notification.Builder(this, ALERT_CHANNEL_ID)
-                    .setContentTitle(title)
-                    .setContentText(text)
-                    .setSmallIcon(R.drawable.ic_launcher)
-                    .setContentIntent(openApp)
-                    .setAutoCancel(true)
-                    .setShowWhen(false)
-                    .setTimeoutAfter(waiting ? 8000L : 5000L)
-                    .build();
-            nm.notify(ALERT_NOTIFICATION_ID + (waiting ? 0 : 1), n);
+                PendingIntent openApp = PendingIntent.getActivity(
+                        this, 11, new Intent(this, MainActivity.class),
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+                Notification n = new Notification.Builder(this, ALERT_CHANNEL_ID)
+                        .setContentTitle(title)
+                        .setContentText(text)
+                        .setSmallIcon(R.drawable.ic_launcher)
+                        .setContentIntent(openApp)
+                        .setAutoCancel(true)
+                        .setShowWhen(false)
+                        .setTimeoutAfter(waiting ? 8000L : 5000L)
+                        .build();
+                nm.notify(ALERT_NOTIFICATION_ID + (waiting ? 0 : 1), n);
+                result = "notified";
+            } else {
+                // Notifications are off for this app, so the system would drop the
+                // alert silently. Fall back to a plain vibration, but only when the
+                // ringer is not silent — same rule the system itself would apply.
+                result = fallbackVibrate(waiting);
+            }
         } catch (Throwable t) {
             DiagLog.log("Notify", "post failed: " + t);
+            result = "error:" + t.getClass().getSimpleName();
         }
+        reportNotify(result);
+    }
+
+    private String fallbackVibrate(boolean waiting) {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            int mode = am != null ? am.getRingerMode() : AudioManager.RINGER_MODE_NORMAL;
+            if (mode == AudioManager.RINGER_MODE_SILENT) {
+                return "muted";
+            }
+            Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            if (v == null || !v.hasVibrator()) {
+                return "no-vibrator";
+            }
+            long[] pattern = waiting ? new long[]{0, 90, 70, 90} : new long[]{0, 55};
+            v.vibrate(VibrationEffect.createWaveform(pattern, -1));
+            return mode == AudioManager.RINGER_MODE_VIBRATE ? "vibrate-ringer" : "vibrate-fallback";
+        } catch (Throwable t) {
+            return "vibrate-failed";
+        }
+    }
+
+    private void reportNotify(String result) {
+        DiagLog.log("Notify", "result=" + result);
+        WebView wv = webView;
+        if (wv == null) return;
+        final String js = "window.__petNotifyResult&&window.__petNotifyResult("
+                + org.json.JSONObject.quote(result) + ")";
+        wv.post(() -> {
+            try {
+                wv.evaluateJavascript(js, null);
+            } catch (Throwable ignored) {}
+        });
     }
 
     private void ensureAlertChannel(NotificationManager nm) {

@@ -1264,7 +1264,33 @@
         try {
           if (window.MiRearPet && typeof window.MiRearPet.notifyAgent === "function") {
             window.MiRearPet.notifyAgent(state, detail || "");
+            sendDiag({ notif: state });
+          } else {
+            sendDiag({ notif: "no-bridge:" + state });
           }
+        } catch (_) {}
+      }
+
+      // The Android shell reports back what actually happened to the alert, so a
+      // blocked channel or a muted phone can be told apart from a broken bridge.
+      window.__petNotifyResult = function (result) {
+        sendDiag({ result: String(result || "") });
+      };
+
+      // Reports what this client can do, so a missing alert can be diagnosed
+      // from the hub instead of guessing.
+      function sendDiag(extra) {
+        try {
+          const body = Object.assign({
+            bridge: (window.MiRearPet && typeof window.MiRearPet.notifyAgent === "function") ? 1 : 0,
+            preview: isPreview ? 1 : 0,
+            ua: (navigator.userAgent || "").slice(0, 90),
+          }, extra || {});
+          fetch(apiUrl("/api/diag"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          }).catch(() => {});
         } catch (_) {}
       }
 
@@ -1676,6 +1702,7 @@
       }
 
       connectSSE();
+      sendDiag();
 
       // ================= WAKE LOCK & FULLSCREEN =================
       let wakeLock = null;

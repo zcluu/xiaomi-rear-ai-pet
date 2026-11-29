@@ -275,6 +275,7 @@ class UniversalStatusHub:
         self._stats_date = ""
         self._stats_completed = 0
         self._stats_waiting = 0
+        self._diag: List[Dict[str, Any]] = []
         self._last_payload_str = ""
         self._current = self._build_snapshot()
         self._stop_event = threading.Event()
@@ -351,6 +352,22 @@ class UniversalStatusHub:
 
         self._refresh_and_broadcast()
         return {"ok": True, "provider": provider, "state": state}
+
+    def note_diag(self, body: Dict[str, Any]) -> None:
+        """Record what a phone reports about itself (bridge present, notification
+        attempted, UA). Purely for debugging the alert path."""
+        item = {
+            k: str(body.get(k, ""))[:90]
+            for k in ("bridge", "notif", "result", "preview", "ua")
+        }
+        item["at"] = round(time.time(), 1)
+        with self._lock:
+            self._diag.append(item)
+            self._diag = self._diag[-12:]
+
+    def get_diag(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self._diag)
 
     def acknowledge_all(self) -> None:
         with self._lock:
@@ -791,6 +808,11 @@ def make_handler(
                 self._send_json({"ok": True})
                 return
 
+            if path == "/api/diag":
+                hub.note_diag(self._read_json_body())
+                self._send_json({"ok": True})
+                return
+
             if path == "/api/agents/install":
                 if not allow_agent_install:
                     self._send_json(
@@ -846,6 +868,11 @@ def make_handler(
 
             if path == "/api/status":
                 body = json.dumps(hub.get_current(), ensure_ascii=False).encode("utf-8")
+                self._send_bytes(body, "application/json; charset=utf-8", head_only=head_only)
+                return
+
+            if path == "/api/diag":
+                body = json.dumps({"ok": True, "items": hub.get_diag()}, ensure_ascii=False).encode("utf-8")
                 self._send_bytes(body, "application/json; charset=utf-8", head_only=head_only)
                 return
 
