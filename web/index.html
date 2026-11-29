@@ -1161,7 +1161,30 @@
   <script>
     (() => {
       const params = new URLSearchParams(location.search);
-      const isPreview = params.get("preview") === "1";
+
+      // Console or rear screen is decided by the client itself, not by whichever
+      // URL the server happened to hand out: a desktop browser gets the console,
+      // a phone/tablet gets the rear screen. Otherwise opening the plain address
+      // in a desktop tab renders the phone layout AND is counted as a connected
+      // phone, which makes the console report one more device than there is.
+      // ?preview=1 forces the console, ?preview=0 forces the phone view (useful
+      // to eyeball the rear layout on a PC).
+      function isHandheld() {
+        const ua = navigator.userAgent || "";
+        if (/Android|iPhone|iPod|Mobile|HarmonyOS|MiuiBrowser|MQQBrowser/i.test(ua)) return true;
+        if (/iPad/.test(ua)) return true;
+        // iPadOS 13+ reports a Mac UA; multi-touch is the tell.
+        if (/Macintosh/.test(ua)) return navigator.maxTouchPoints > 1;
+        // A desktop OS stays a desktop even with a touchscreen or a narrow
+        // window, so resizing the console never flips it into the phone layout.
+        if (/Windows NT|CrOS|X11|Linux x86_64/i.test(ua)) return false;
+        const coarse = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+        return !!(coarse && Math.min(window.innerWidth, window.innerHeight) < 820);
+      }
+
+      const previewParam = params.get("preview");
+      const isPreview =
+        previewParam === "1" ? true : previewParam === "0" ? false : !isHandheld();
       if (isPreview) document.body.classList.add("preview-mode");
 
       // ================= PERSISTED CONFIG =================
@@ -1180,12 +1203,15 @@
       try {
         const saved = JSON.parse(localStorage.getItem("mi_rear_pet_cfg_v1") || "{}");
         cfg = { ...DEFAULT_CFG, ...saved };
-        // Older builds hard-defaulted the clock to off, so a stale value may be
-        // sitting in localStorage. Re-seed it once per device from the default
-        // above; afterwards the user's own choice wins.
-        if (!saved.clockSeeded) {
+        // The clock default follows the role this browser plays, and the role
+        // can change (a desktop tab that used to open the plain address now gets
+        // the console). Re-seed whenever the role differs from the stored one;
+        // afterwards the user's own choice wins.
+        const clockMode = isPreview ? "console" : "phone";
+        if (!saved.clockSeeded || saved.clockMode !== clockMode) {
           cfg.showClock = DEFAULT_CFG.showClock;
           cfg.clockSeeded = true;
+          cfg.clockMode = clockMode;
           localStorage.setItem("mi_rear_pet_cfg_v1", JSON.stringify(cfg));
         }
       } catch (_) {}
