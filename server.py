@@ -255,6 +255,15 @@ def get_lan_ip() -> str:
     return get_lan_ips()[0]
 
 
+def _stats_path() -> Path:
+    """Where the daily counters live. State, not logs: one tiny JSON file holding
+    just today's two numbers. Override with MI_REAR_PET_STATE."""
+    override = os.environ.get("MI_REAR_PET_STATE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".mi-rear-pet" / "hub-state.json"
+
+
 class UniversalStatusHub:
     """Standalone multi-agent state reducer + SSE broadcaster."""
 
@@ -270,11 +279,11 @@ class UniversalStatusHub:
         self._agy_ax_waiting = False
         self._agy_ax_next_check = 0.0
         self._agy_ax_backoff_until = 0.0
-        # "Today" counters shown in the phone's calibration drawer. In-memory on
-        # purpose: a hub restart just starts the day over, nothing is persisted.
-        self._stats_date = ""
-        self._stats_completed = 0
-        self._stats_waiting = 0
+        # "Today" counters shown in the phone's calibration drawer. Small enough
+        # to keep in a JSON file so a hub restart does not wipe the day; the file
+        # is state, not a log — it only ever holds one day's two numbers.
+        self._stats_path = _stats_path()
+        self._stats_date, self._stats_completed, self._stats_waiting = self._load_stats()
         self._diag: List[Dict[str, Any]] = []
         self._last_payload_str = ""
         self._current = self._build_snapshot()
@@ -308,11 +317,7 @@ class UniversalStatusHub:
             old = self._sessions.get(key)
             # Console test events must not inflate the daily counters.
             counted = session != "console-test"
-            today = time.strftime("%Y-%m-%d", time.localtime(now))
-            if counted and today != self._stats_date:
-                self._stats_date = today
-                self._stats_completed = 0
-                self._stats_waiting = 0
+            stats_dirty = self._roll_stats_day(now)
             self._sessions[key] = {
                 "provider": provider,
                 "state": state,
@@ -323,12 +328,14 @@ class UniversalStatusHub:
             }
             if counted and state == "waiting_user" and (not old or old.get("state") != "waiting_user"):
                 self._stats_waiting += 1
+                stats_dirty = True
             if is_completion:
                 old_turn = old.get("completed_turn") if old else None
                 if not turn or turn != old_turn:
                     self._completion_seq += 1
                     if counted:
                         self._stats_completed += 1
+                        stats_dirty = True
                     self._completions.append(
                         {
                             "provider": provider,
@@ -338,6 +345,8 @@ class UniversalStatusHub:
                     )
                     self._completions = self._completions[-64:]
                     self._sessions[key]["completed_turn"] = turn or str(self._completion_seq)
+            if stats_dirty:
+                self._save_stats()
 
             self._recent_events.insert(
                 0,
@@ -352,6 +361,51 @@ class UniversalStatusHub:
 
         self._refresh_and_broadcast()
         return {"ok": True, "provider": provider, "state": state}
+
+    def _load_stats(self) -> Tuple[str, int, int]:
+        today = time.strftime("%Y-%m-%d")
+        try:
+            data = json.loads(self._stats_path.read_text("utf-8"))
+        except Exception:
+            return today, 0, 0
+        if str(data.get("date", "")) != today:
+            return today, 0, 0
+        try:
+            return today, max(0, int(data.get("completed", 0))), max(0, int(data.get("waiting", 0)))
+        except Exception:
+            return today, 0, 0
+
+    def _save_stats(self) -> None:
+        """Atomic write; never let a disk problem break event handling."""
+        try:
+            self._stats_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._stats_path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(
+                    {
+                        "date": self._stats_date,
+                        "completed": self._stats_completed,
+                        "waiting": self._stats_waiting,
+                    },
+                    ensure_ascii=False,
+                ),
+                "utf-8",
+            )
+            os.replace(tmp, self._stats_path)
+        except Exception:
+            pass
+
+    def _roll_stats_day(self, now: Optional[float] = None) -> bool:
+        """Zero the counters when the local date changes. Returns True on a roll,
+        so the caller can persist and rebroadcast."""
+        stamp = now if now is not None else time.time()
+        today = time.strftime("%Y-%m-%d", time.localtime(stamp))
+        if today == self._stats_date:
+            return False
+        self._stats_date = today
+        self._stats_completed = 0
+        self._stats_waiting = 0
+        return True
 
     def note_diag(self, body: Dict[str, Any]) -> None:
         """Record what a phone reports about itself (bridge present, notification
@@ -553,6 +607,11 @@ class UniversalStatusHub:
     def _watch_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
+                # Midnight rollover is a timer, not a side effect of the next
+                # event, so the drawer is correct even on a quiet night.
+                with self._lock:
+                    if self._roll_stats_day():
+                        self._save_stats()
                 self._poll_antigravity_permission_ui()
                 self._refresh_and_broadcast()
             except Exception:
