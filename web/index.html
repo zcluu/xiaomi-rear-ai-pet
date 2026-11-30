@@ -1300,15 +1300,13 @@
         } catch (_) {}
       }
 
-      // "cx · vipa-151，cc · zclu" — what the notification body shows.
+      // "cx · my-laptop，cc · my-desktop" — what the notification body shows.
       function statusSummary(state) {
         const st = getActiveState();
         const parts = [];
         for (const [p, s] of Object.entries(st.providers || {})) {
           if (s !== state) continue;
-          const per = (st.provider_devices || {})[p] || {};
-          const devs = Object.entries(per).filter(([, ds]) => ds === state).map(([d]) => d);
-          parts.push(devs.length ? `${devs.join("/")} · ${providerMeta(p).label}` : providerMeta(p).label);
+          parts.push(providerLine(p, state, st));
         }
         return parts.join("，");
       }
@@ -1336,21 +1334,41 @@
       }
 
       const PROVIDER_META = {
-        codex: { label: "cx" },
-        dsh: { label: "ds" },
-        antigravity: { label: "ag" },
-        claude: { label: "cc" },
-        workbuddy: { label: "wb" },
-        codebuddy: { label: "cb" },
-        cursor: { label: "cu" },
-        gemini: { label: "gm" },
-        grok: { label: "gk" },
-        custom: { label: "ai" },
+        codex: { label: "cx", name: "Codex" },
+        dsh: { label: "ds", name: "DeepSeek Harness" },
+        antigravity: { label: "ag", name: "Antigravity" },
+        claude: { label: "cc", name: "Claude Code" },
+        workbuddy: { label: "wb", name: "WorkBuddy" },
+        codebuddy: { label: "cb", name: "CodeBuddy" },
+        cursor: { label: "cu", name: "Cursor" },
+        gemini: { label: "gm", name: "Gemini" },
+        grok: { label: "gk", name: "Grok" },
+        custom: { label: "ai", name: "AI" },
       };
 
       // Unknown providers reported from other machines still get a badge.
       function providerMeta(key) {
-        return PROVIDER_META[key] || { label: String(key || "AI").slice(0, 10) };
+        const fallback = String(key || "AI").slice(0, 10);
+        return PROVIDER_META[key] || { label: fallback, name: fallback };
+      }
+
+      // 通知面板比背屏宽裕，用全名 + 目录名，而不是 cx / cb 这种缩写。
+      function providerName(key) {
+        const meta = providerMeta(key);
+        return meta.name || meta.label || "AI";
+      }
+      function dirLabel(path) {
+        let p = String(path || "");
+        while (p.endsWith("/")) p = p.slice(0, -1);
+        const i = p.lastIndexOf("/");
+        return i >= 0 ? p.slice(i + 1) : p;
+      }
+      function providerLine(provider, state, snap) {
+        const st = snap || getActiveState();
+        const dir = dirLabel((st.provider_dirs || {})[provider]);
+        const per = (st.provider_devices || {})[provider] || {};
+        const devs = Object.entries(per).filter(([, s]) => s === state).map(([d]) => d);
+        return [providerName(provider), dir, devs.join("/")].filter(Boolean).join(" · ");
       }
 
       const STATE_PRIORITY = {
@@ -1365,6 +1383,8 @@
       let liveData = {
         hub_online: false,
         providers: { codex: "idle", dsh: "idle", claude: "idle", antigravity: "idle" },
+        provider_devices: {},
+        provider_dirs: {},
         combined: "idle",
         completion_epoch: "",
         completions: [],
@@ -1424,7 +1444,7 @@
           if (typeof spawnFireworks === "function" && typeof cw === "number") {
             spawnFireworks();
           }
-          notifyAgent("completed_unread", finished.map((p) => providerMeta(p).label).join("/"));
+          notifyAgent("completed_unread", finished.map((p) => providerLine(p, "completed_unread", payload)).join(" / "));
         }
       }
 

@@ -310,6 +310,7 @@ class UniversalStatusHub:
         turn = str(body.get("turn") or "")[:48]
         event_name = str(body.get("event") or state)[:48]
         device = str(body.get("device") or "").strip()[:32]
+        working_dir = str(body.get("dir") or "").strip().replace("\\", "/")[:200]
         is_completion = bool(body.get("completion", False)) or state == "completed_unread"
 
         with self._lock:
@@ -325,6 +326,7 @@ class UniversalStatusHub:
                 "turn": turn,
                 "event": event_name,
                 "device": device,
+                "dir": working_dir,
             }
             if counted and state == "waiting_user" and (not old or old.get("state") != "waiting_user"):
                 self._stats_waiting += 1
@@ -469,6 +471,8 @@ class UniversalStatusHub:
 
             providers: Dict[str, str] = {p: "idle" for p in PROVIDERS}
             provider_devices: Dict[str, Dict[str, str]] = {}
+            provider_dirs: Dict[str, str] = {}
+            dir_rank: Dict[str, tuple] = {}
             for item in self._sessions.values():
                 p = item["provider"]
                 st = item["state"]
@@ -479,6 +483,12 @@ class UniversalStatusHub:
                     bucket = provider_devices.setdefault(p, {})
                     if PRIORITY.get(st, 0) > PRIORITY.get(bucket.get(dev, "idle"), 0):
                         bucket[dev] = st
+                workdir = str(item.get("dir") or "")
+                if workdir:
+                    rank = (PRIORITY.get(st, 0), float(item.get("at", 0)))
+                    if p not in dir_rank or rank > dir_rank[p]:
+                        dir_rank[p] = rank
+                        provider_dirs[p] = workdir
 
             if self._agy_ax_waiting and providers.get("antigravity") == "running":
                 providers["antigravity"] = "waiting_user"
@@ -493,6 +503,7 @@ class UniversalStatusHub:
                 "stale": False,
                 "providers": providers,
                 "provider_devices": provider_devices,
+                "provider_dirs": provider_dirs,
                 "devices": devices,
                 "combined": combined,
                 "completion_epoch": self._completion_epoch,
@@ -512,6 +523,7 @@ class UniversalStatusHub:
         key_obj = {
             "providers": snap["providers"],
             "provider_devices": snap.get("provider_devices", {}),
+            "provider_dirs": snap.get("provider_dirs", {}),
             "devices": snap.get("devices", []),
             "combined": snap["combined"],
             "completion_epoch": snap.get("completion_epoch", ""),

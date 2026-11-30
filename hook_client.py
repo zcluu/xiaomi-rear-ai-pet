@@ -98,6 +98,32 @@ def _extract_session_id(provider: str, payload: dict) -> str:
     return _short_hash(f"{provider}:default")
 
 
+def _extract_working_dir(payload: dict) -> str:
+    """Best-effort project directory for this event, used only for display."""
+    for key in (
+        "cwd",
+        "working_directory",
+        "workingDirectory",
+        "workspace",
+        "workspace_dir",
+        "workspaceDir",
+        "project_dir",
+        "projectPath",
+        "root",
+    ):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().replace("\\", "/").rstrip("/")
+    for key in ("PWD", "OLDPWD"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val.replace("\\", "/").rstrip("/")
+    try:
+        return os.getcwd().replace("\\", "/").rstrip("/")
+    except OSError:
+        return ""
+
+
 def _extract_turn_id(payload: dict) -> str:
     for key in ("turn_id", "turnId", "execution_id", "executionId", "invocation_id", "generation_id"):
         val = payload.get(key)
@@ -339,6 +365,7 @@ def main() -> None:
                     "session": _extract_session_id(provider, payload),
                     "turn": _extract_turn_id(payload),
                     "device": DEVICE,
+                    "dir": _extract_working_dir(payload)[:200],
                     "completion": is_completion,
                     "at": time.time(),
                 }
